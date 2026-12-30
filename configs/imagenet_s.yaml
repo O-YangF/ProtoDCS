@@ -1,0 +1,66 @@
+# Configuration for DPE Hyperparameters
+scenario_type: "close-set"
+# --- Positive Cache Configuration ---
+positive:
+  enabled: True
+  shot_capacity: 3
+  alpha: 7
+  beta: 7.45
+
+strategy_params:
+  conservative_os_threshold_A: 0.18208349803149618
+  ood_detection_threshold_B: 0.20994773558405022
+
+  similarity_threshold: 0.9
+  align_threshold: 0.4069071944439444
+  come_tau: 1
+  dynamic_threshold_base: 0.4957791339621679
+  uncertainty_threshold: 0.5
+  max_buffer_per_class: 4
+  buffer_limit: 100
+  global_update_threshold_factor: 0.1
+
+  id_text_separation_weight: 2 # Weight for ID TEXT prototype separation loss (applied in OOD branch)
+  id_visual_separation_weight: 2 # Weight for ID VISUAL prototype separation loss (applied in OOD branch)
+
+  window_size_C: 500 # Size of the OS score window
+  min_samples_for_gmm_C: 500 # Min samples to start GMM fit
+  gmm_ood_probability_threshold: 1
+  initial_os_threshold_C_fallback: 1
+  percentile_C_dynamic_fallback: 15
+  gmm_convergence_tol: 0.00001 # GMM convergence tolerance
+  gmm_n_init: 3 # GMM number of initializations
+
+  # Dynamic Thresholds
+  initial_thresh_A_fallback: 100
+  initial_thresh_B_fallback: 100
+  percentile_A_dynamic: 100                   # e.g., 10th percentile of initial_os_score window for A
+  p_ID_estimate_for_B: 1                 # Estimated ID proportion (0.0-1.0) for B from initial_os_score window
+  dynamic_thresh_AB_window_size: 200        # Sliding window size for calculating dynamic A & B
+  min_samples_for_dynamic_AB: 100           # Min samples in window to start dynamic A & B calculation
+  update_AB_every_n_steps: 10               # Frequency (in steps) to update dynamic A and B
+
+  initial_thresh_D_fallback: 1.2
+  percentile_D_dynamic: 95
+  dynamic_thresh_D_window_size: 200
+  update_D_every_n_steps: 10
+  w_os_semantic: 1.0
+  w_os_pos_cache_guidance: 0.3
+  w_os_ood_cache_guidance: 0.3
+
+  esm_rho: 0.05
+
+  gmm_refit_interval: 100000 # Interval for GMM refitting
+  plot_interval: 100000 # Interval for plotting metrics
+
+learning_rate:
+  text: 0.0006
+  image: 0.0006
+  align: 0.2
+  uncertainty_reg_weight: 0.1
+  text_wd: 0.01
+  image_wd: 0.01
+  adam_eps: 0.000000001
+  infonce_temp: 0.07
+
+optuna_trials: 200 # Example for number of Optuna trials
