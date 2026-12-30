@@ -104,7 +104,7 @@ pip install torch torchvision
 pip install -r requirements.txt
 ```
 
-> **Note on dependencies:** `requirements.txt` includes `open-clip-torch`, `matplotlib`, and `gdown` because they are imported at the top level in the original `utils.py` and `datasets/utils.py`.
+> **Note on dependencies:** `requirements.txt` includes `matplotlib` and `gdown` because they are imported at the top level in the original unmodified `utils.py` and `datasets/utils.py`.
 
 ### Pretrained CLIP Weights
 

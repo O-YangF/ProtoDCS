@@ -1,7 +1,6 @@
 torch
 torchvision
 numpy
-scipy
 scikit-learn
 pyyaml
 tqdm
@@ -9,6 +8,5 @@ pillow
 ftfy
 regex
 info-nce-pytorch
-open-clip-torch
 matplotlib
 gdown

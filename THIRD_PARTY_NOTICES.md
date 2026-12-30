@@ -29,4 +29,4 @@ The original ProtoDCS code authored by the ProtoDCS authors is licensed under th
 - **License:** MIT License
 
 ## 5. External Python Dependencies
-External libraries listed in `requirements.txt` (including `torch`, `torchvision`, `numpy`, `scipy`, `scikit-learn`, `pyyaml`, `tqdm`, `pillow`, `ftfy`, `regex`, `info-nce-pytorch`, `open-clip-torch`, `matplotlib`, and `gdown`) are installed separately via package managers and remain subject to their respective upstream licenses.
+External libraries listed in `requirements.txt` (including `torch`, `torchvision`, `numpy`, `scikit-learn`, `pyyaml`, `tqdm`, `pillow`, `ftfy`, `regex`, `info-nce-pytorch`, `matplotlib`, and `gdown`) are installed separately via package managers and remain subject to their respective upstream licenses.
