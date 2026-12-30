@@ -1,0 +1,45 @@
+# Configuration for DPE Hyperparameters
+
+# --- Positive Cache Configuration ---
+positive:
+  enabled: True
+  shot_capacity: 5
+  alpha: 5.119640347603726
+  beta: 9.515346849173701
+
+strategy_params:
+  similarity_threshold: 0.9
+  align_threshold: 0.3216545320320715
+  come_tau: 0.5146555234942959
+  # dynamic_threshold_base: 0.4957791339621679
+  dynamic_threshold_base: 0.1
+  uncertainty_threshold: 0.7955526920249448
+  max_buffer_per_class: 8
+  buffer_limit: 80
+  # global_update_threshold_factor: 0.3911835794755869
+  global_update_threshold_factor: 0.1
+
+  window_size_C: 500 # Size of the OS score window
+  min_samples_for_gmm_C: 500 # Min samples to start GMM fit
+  gmm_ood_probability_threshold: 0.85
+  initial_os_threshold_C_fallback: 0.
+  percentile_C_dynamic_fallback: 15
+  gmm_convergence_tol: 0.00001 # GMM convergence tolerance
+  gmm_n_init: 3 # GMM number of initializations
+
+  # Dynamic Thresholds
+  initial_thresh_A_fallback: 0.3
+  initial_thresh_B_fallback: 100
+  percentile_A_dynamic: 1                   # e.g., 10th percentile of initial_os_score window for A
+  p_ID_estimate_for_B: 1                 # Estimated ID proportion (0.0-1.0) for B from initial_os_score window
+  dynamic_thresh_AB_window_size: 200        # Sliding window size for calculating dynamic A & B
+  min_samples_for_dynamic_AB: 100           # Min samples in window to start dynamic A & B calculation
+  update_AB_every_n_steps: 10               # Frequency (in steps) to update dynamic A and B
+
+learning_rate:
+  text: 0.0001
+  image: 0.0001
+  align: 0.17709089022932667
+  uncertainty_reg_weight: 0.06016724109752864
+
+optuna_trials: 200 # Example for number of Optuna trials
