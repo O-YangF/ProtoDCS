@@ -20,7 +20,7 @@ Official PyTorch implementation of the **IEEE TCSVT 2026** paper:
 - **Authors:** Wei Luo\*<sup>1,2</sup>, Yangfan Ou\*<sup>3</sup>, Jin Deng<sup>1</sup>, Zeshuai Deng<sup>3</sup>, Xiquan Yan<sup>4</sup>, Zhiquan Wen†<sup>3</sup>, and Mingkui Tan†<sup>2,3</sup>  
   <sub><sup>1</sup>South China Agricultural University &nbsp;·&nbsp; <sup>2</sup>Pazhou Laboratory &nbsp;·&nbsp; <sup>3</sup>South China University of Technology &nbsp;·&nbsp; <sup>4</sup>Hunan Normal University</sub>  
   <sub>*Wei Luo and Yangfan Ou contributed equally to this work. †Corresponding authors: Zhiquan Wen, Mingkui Tan.</sub>
-- **Journal:** *IEEE Transactions on Circuits and Systems for Video Technology (IEEE TCSVT)*, Vol. 36, No. 11, pp. 16963–16977, November 2026 (Early Access: July 27, 2026; Version of Record: October 30, 2026)
+- **Journal:** *IEEE Transactions on Circuits and Systems for Video Technology (IEEE TCSVT)*, Vol. 36, No. 11, pp. 16963–16977, November 2026 (Early Access: July 27, 2026; Date of Current Version: October 30, 2026)
 - **IEEE Xplore:** [https://ieeexplore.ieee.org/document/11626173/](https://ieeexplore.ieee.org/document/11626173/)
 - **DOI (Paper & Supplementary Material):** [https://doi.org/10.1109/TCSVT.2026.3717446](https://doi.org/10.1109/TCSVT.2026.3717446)
 - **arXiv Preprint:** [https://arxiv.org/abs/2602.23653](https://arxiv.org/abs/2602.23653)
@@ -91,7 +91,7 @@ Unlabeled Test Stream (csID + csOOD)
 
 ### Environment Setup
 
-The original code was developed and run with Python 3.10 and PyTorch (CUDA-enabled GPU recommended).
+Python 3.10 and PyTorch (CUDA-enabled GPU recommended) are recommended for running this codebase.
 
 ```bash
 conda create -n protodcs python=3.10 -y
@@ -142,7 +142,6 @@ dataset/
 ├── ImageNet-O-64x64-C/
 │   └── <corruption>/5/<wnid>/            # 15 corruptions, severity 5
 ├── imagenet/
-│   ├── classnames.txt
 │   └── images/                           # torchvision ImageNet val split structure
 ├── imagenet-adversarial/
 │   ├── classnames.txt
