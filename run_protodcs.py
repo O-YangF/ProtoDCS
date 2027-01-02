@@ -1,1134 +1,1047 @@
-# =============================================================================
-# Imports
-# =============================================================================
-import random
+"""Official PyTorch implementation of ProtoDCS (IEEE TCSVT 2026).
+
+Paper:
+    ProtoDCS: Toward Robust and Efficient Open-Set Test-Time Adaptation
+    for Vision-Language Models
+    Wei Luo*, Yangfan Ou*, Jin Deng, Zeshuai Deng, Xiquan Yan,
+    Zhiquan Wen, and Mingkui Tan
+    IEEE Transactions on Circuits and Systems for Video Technology,
+    Vol. 36, No. 11, pp. 16963-16977, November 2026.
+"""
+
+from __future__ import annotations
+
 import argparse
-from tqdm import tqdm
-from copy import deepcopy
-import os
-import torch
-import torch.nn.functional as F
-import torch.nn as nn
-from info_nce import InfoNCE # For alignment loss calculation
-import numpy as np
-import math
 from collections import deque
-from sklearn.mixture import GaussianMixture
-from sklearn.metrics import roc_auc_score, roc_curve
-import yaml
+from copy import deepcopy
+import math
+import os
+import random
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 from sklearn import metrics
-import clip
-from utils import * 
+from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.mixture import GaussianMixture
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from tqdm import tqdm
+import yaml
+
 
 # =============================================================================
-# Argument Parsing
+# CLI Arguments
 # =============================================================================
-def get_arguments():
+
+def get_arguments() -> argparse.Namespace:
     """Parses command line arguments."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--config', dest='config', required=True, help='Settings file (yaml) or directory for dataset-specific configs.')
-    parser.add_argument('--wandb-log', dest='wandb', action='store_true', help='Log results to Weights & Biases.')
-    parser.add_argument('--datasets', dest='datasets', type=str, required=True, help="Datasets (e.g., I/A/V/R/S or ood1/ood2). Separated by '/'.")
-    parser.add_argument('--data-root', dest='data_root', type=str, default='./dataset/', help='Path to datasets.')
-    parser.add_argument('--backbone', dest='backbone', type=str, choices=['RN50', 'ViT-B/16', 'SigLIP', 'OpenCLIP'], required=True, help='CLIP backbone.')
-    parser.add_argument('--coop', dest='coop', action='store_true', help='Use CoOp weights for initialization.')
-    parser.add_argument('--optuna_mode', type=int, choices=[0, 1], default=None,
-                        help='Optuna mode: 0 for individual dataset optimization/evaluation, 1 for multi-dataset average optimization. Default: None (no Optuna).')
-    parser.add_argument('--resume', type=str, default=None, help='Path to Optuna study checkpoint (.pkl).')
-    args = parser.parse_args()
-    return args
-        
-# =============================================================================
-# Helper Function Definitions
-# =============================================================================
-def calculate_edl_metrics_robust(logits):
-    """
-    Calculates metrics based on a robust Evidential Deep Learning framework.
-    It permanently uses the ReLU-based evidence calculation (LogTokU-style).
+    parser = argparse.ArgumentParser(description="ProtoDCS: Open-Set Test-Time Adaptation for VLMs")
+    parser.add_argument(
+        "--config",
+        dest="config",
+        required=True,
+        help="Path to a YAML config file or a directory of dataset-specific YAML configs.",
+    )
+    parser.add_argument(
+        "--datasets",
+        dest="datasets",
+        type=str,
+        required=True,
+        help="Slash-separated dataset identifiers (e.g., I/A/V/R/S or ood1/ood2/...).",
+    )
+    parser.add_argument(
+        "--data-root",
+        dest="data_root",
+        type=str,
+        default="./dataset/",
+        help="Root directory containing datasets.",
+    )
+    parser.add_argument(
+        "--backbone",
+        dest="backbone",
+        type=str,
+        choices=["RN50", "ViT-B/16"],
+        required=True,
+        help="Frozen CLIP visual backbone.",
+    )
+    parser.add_argument(
+        "--coop",
+        dest="coop",
+        action="store_true",
+        help="Use CoOp weights for text prototype initialization.",
+    )
+    parser.add_argument(
+        "--seeds",
+        dest="seeds",
+        type=int,
+        nargs="+",
+        default=[1],
+        help="Random seed(s) for test-stream ordering (e.g., --seeds 42 100 2026).",
+    )
+    return parser.parse_args()
 
-    Args:
-        logits (torch.Tensor): The output logits from the model.
 
-    Returns:
-        dict: A dictionary containing:
-              'aleatoric_uncertainty' (AU): The entropy of the belief distribution.
-              'epistemic_uncertainty' (EU): The model's robust cognitive uncertainty.
+# =============================================================================
+# Core Algorithmic Components (Equations 2-13, Algorithms 1-2)
+# =============================================================================
+
+def calculate_edua_uncertainty(
+    logits: torch.Tensor,
+    lambda_au: float = 1.0,
+) -> Dict[str, torch.Tensor]:
+    """Computes Evidential Aleatoric (AU) and Epistemic (EU) Uncertainty (Eq. 6-7).
+
+    Given raw evidence logits z, sets e = ReLU(z), alpha = e + 1, S = sum(alpha):
+        AU = -sum_k (alpha_k / S) * (psi(alpha_k + 1) - psi(S + 1))
+        EU = K / S
+        L_EDUA = lambda_au * AU + EU
     """
-    # Handle empty or invalid input
     if not isinstance(logits, torch.Tensor) or logits.numel() == 0 or logits.size(-1) == 0:
-        device = logits.device if isinstance(logits, torch.Tensor) else 'cpu'
+        device = logits.device if isinstance(logits, torch.Tensor) else torch.device("cpu")
         return {
-            'aleatoric_uncertainty': torch.tensor(0.0, device=device),
-            'epistemic_uncertainty': torch.tensor(1.0, device=device) # Max uncertainty
+            "total_uncertainty": torch.tensor(0.0, device=device),
+            "aleatoric_uncertainty": torch.tensor(0.0, device=device),
+            "epistemic_uncertainty": torch.tensor(1.0, device=device),
         }
 
-    K = logits.size(-1)
-    if K == 0:
-        return {
-            'aleatoric_uncertainty': torch.tensor(0.0, device=logits.device),
-            'epistemic_uncertainty': torch.tensor(1.0, device=logits.device)
-        }
-
-    # --- Step 1: Calculate Evidence using the robust ReLU method ---
+    k_classes = logits.size(-1)
     evidence = F.relu(logits)
-    alpha = evidence + 1
+    alpha = evidence + 1.0
+    strength = torch.clamp(alpha.sum(dim=-1, keepdim=True), min=1e-9)
 
-    # --- Step 2: Calculate Dirichlet Strength (S) and Epistemic Uncertainty (EU) ---
-    S = alpha.sum(dim=-1, keepdim=True)
-    S = torch.clamp(S, min=1e-9) # Prevent division by zero
-
-    epistemic_uncertainty = K / S # This is the robust EU
-    epistemic_uncertainty = torch.clamp(epistemic_uncertainty.squeeze(), min=1e-10) # 确保是1D
-    uncertainty_entropy = -epistemic_uncertainty * torch.log(epistemic_uncertainty)
-
-    # --- Step 3: Calculate Beliefs and Aleatoric Uncertainty (AU as belief entropy) ---
-    belief = evidence / S
-    belief_clamped = torch.clamp(belief, min=1e-10) # for numerical stability
-    aleatoric_uncertainty = -torch.sum(belief_clamped * torch.log(belief_clamped), dim=-1)
-    total_entropy = aleatoric_uncertainty + uncertainty_entropy
-
-    max_entropy_val = K + 1
-    if max_entropy_val > 1:
-        max_entropy = torch.log(torch.tensor(max_entropy_val, dtype=torch.float, device=logits.device))
-        if max_entropy > 1e-9:
-            total_entropy = total_entropy / max_entropy
-            aleatoric_uncertainty = aleatoric_uncertainty / max_entropy
+    au = -torch.sum(
+        (alpha / strength) * (torch.digamma(alpha + 1.0) - torch.digamma(strength + 1.0)),
+        dim=-1,
+    )
+    eu = (float(k_classes) / strength).squeeze(-1)
+    total_unc = float(lambda_au) * au + eu
 
     return {
-        'total_entropy': total_entropy.mean(),
-        'aleatoric_uncertainty': aleatoric_uncertainty.mean(),
-        'epistemic_uncertainty': epistemic_uncertainty.mean()
+        "total_uncertainty": total_unc.mean(),
+        "aleatoric_uncertainty": au.mean(),
+        "epistemic_uncertainty": eu.mean(),
     }
 
-def get_true_labels(dataset, shuffle_indices=None):
-    labels = []
-    for idx in range(len(dataset)):
-        label = dataset[idx][1]
-        if isinstance(label, torch.Tensor):
-            labels.append(label.item())
-        elif isinstance(label, (int, np.integer)):
-            labels.append(int(label))
-        else:
-            raise ValueError(f"Unexpected label type at index {idx}: {type(label)}")
-    labels = np.array(labels)
-    if shuffle_indices is not None:
-        inverse_indices = np.argsort(shuffle_indices)
-        labels = labels[inverse_indices]
-    return labels
 
-# Wrapper function for InfoNCE loss calculation
-def InfoNCELoss(A, B):
-    """Calculates InfoNCE loss."""
-    loss_func = InfoNCE(temperature=0.01, reduction='mean') # Temp can be configurable
-    return loss_func(A, B)
+def infonce_loss(
+    query: torch.Tensor,
+    positive_key: torch.Tensor,
+    temperature: float = 0.01,
+) -> torch.Tensor:
+    """Computes cross-modal InfoNCE alignment loss between matched visual and text prototypes."""
+    q = F.normalize(query, dim=-1)
+    k = F.normalize(positive_key, dim=-1)
+    logits = (q @ k.transpose(-2, -1)) / temperature
+    labels = torch.arange(q.shape[0], dtype=torch.long, device=q.device)
+    return F.cross_entropy(logits, labels, reduction="mean")
 
-# Function to update the positive sample cache
-def update_cache(cache, pred, features_loss, shot_capacity, similarity_threshold=0.9):
+
+def update_cache(
+    cache: Dict[int, List[List[torch.Tensor]]],
+    pred: int,
+    features_logits: List[torch.Tensor],
+    shot_capacity: int,
+    similarity_threshold: float = 0.9,
+    lambda_au: float = 1.0,
+) -> Dict[int, List[List[torch.Tensor]]]:
+    """Diversity-aware visual cache update (Algorithm 2).
+
+    Checks the globally most similar cached feature first:
+      - If cosine similarity exceeds `similarity_threshold`, replaces that item iff the new
+        sample has strictly lower aleatoric uncertainty (AU).
+      - Otherwise, appends if under `shot_capacity`, or replaces the highest-AU cached item.
+    """
     with torch.no_grad():
-        item_to_cache = [features_loss[0].squeeze(), features_loss[1]]
-        new_feature_gpu = features_loss[0].squeeze()  # [FeatureDim]
-        new_logits_gpu = features_loss[1]
-        new_loss = calculate_edl_metrics_robust(new_logits_gpu)['aleatoric_uncertainty']
+        new_feature = features_logits[0].squeeze()
+        new_logits = features_logits[1]
+        item_to_cache = [new_feature, new_logits]
+        new_au = float(
+            calculate_edua_uncertainty(new_logits, lambda_au=lambda_au)["aleatoric_uncertainty"].item()
+        )
 
         if pred not in cache:
             cache[pred] = []
+
+        if len(cache[pred]) == 0:
+            cache[pred].append(item_to_cache)
+            return cache
+
+        cached_features = torch.stack([item[0].squeeze() for item in cache[pred]], dim=0)
+        cached_aus = torch.stack(
+            [
+                calculate_edua_uncertainty(item[1], lambda_au=lambda_au)["aleatoric_uncertainty"]
+                for item in cache[pred]
+            ]
+        )
+        similarities = F.cosine_similarity(new_feature.unsqueeze(0), cached_features, dim=1)
+        best_sim_val, best_sim_idx_t = similarities.max(dim=0)
+        best_sim_idx = int(best_sim_idx_t.item())
+
+        if float(best_sim_val.item()) > similarity_threshold:
+            if new_au < float(cached_aus[best_sim_idx].item()):
+                cache[pred][best_sim_idx] = item_to_cache
+            return cache
+
         if len(cache[pred]) < shot_capacity:
             cache[pred].append(item_to_cache)
             return cache
 
-        cached_features = [item[0].squeeze() for item in cache[pred] if isinstance(item[0], torch.Tensor)]
-        cached_logits = [item[1] for item in cache[pred] if isinstance(item[1], torch.Tensor)]
-        if not cached_features:
-            return cache
-
-        cached_features_tensor = torch.stack(cached_features, dim=0)  # [NumItems, FeatureDim]
-        cached_losses = torch.tensor([calculate_edl_metrics_robust(logit)['aleatoric_uncertainty'] for logit in cached_logits], device=new_feature_gpu.device)
-
-        similarities = F.cosine_similarity(new_feature_gpu.unsqueeze(0), cached_features_tensor, dim=1)
-
-        higher_loss_mask = cached_losses >= new_loss
-        lower_loss_mask = ~higher_loss_mask
-
-        if higher_loss_mask.any():
-            max_sim_higher = similarities[higher_loss_mask].max()
-            max_sim_higher_idx = similarities[higher_loss_mask].argmax() if higher_loss_mask.sum() > 0 else None
-            if max_sim_higher_idx is not None and max_sim_higher >= similarity_threshold:
-                cache[pred][max_sim_higher_idx] = item_to_cache
-                return cache
-        if lower_loss_mask.any() and similarities[lower_loss_mask].max() >= similarity_threshold:
-            return cache
-        if cached_losses.numel() > 0:
-            target_idx = cached_losses.argmax()
-            cache[pred][target_idx] = item_to_cache
-
+        worst_idx = int(cached_aus.argmax().item())
+        cache[pred][worst_idx] = item_to_cache
         return cache
 
-def cache_key_value(image_features, cache, alpha, beta, clip_weights):
+
+def cache_key_value(
+    image_features: torch.Tensor,
+    cache: Dict[int, List[List[torch.Tensor]]],
+    clip_weights: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, List[int]]:
+    """Constructs class-mean visual prototype keys [D, M] and one-hot class values [M, K]."""
     with torch.no_grad():
+        device = image_features.device
+        dtype = image_features.dtype
+        num_classes = clip_weights.size(1)
+
         if not cache:
-            return (torch.empty((image_features.shape[1], 0), device=image_features.device, dtype=image_features.dtype),
-                    torch.empty((0, clip_weights.size(1)), device=image_features.device, dtype=torch.half), [])
+            return (
+                torch.empty((image_features.shape[1], 0), device=device, dtype=dtype),
+                torch.empty((0, num_classes), device=device, dtype=dtype),
+                [],
+            )
 
-        class_indices = sorted(cache.keys())
-        valid_classes = [idx for idx in class_indices if cache[idx]]
+        valid_classes = [idx for idx in sorted(cache.keys()) if cache[idx]]
         if not valid_classes:
-            return (torch.empty((image_features.shape[1], 0), device=image_features.device, dtype=image_features.dtype),
-                    torch.empty((0, clip_weights.size(1)), device=image_features.device, dtype=torch.half), [])
+            return (
+                torch.empty((image_features.shape[1], 0), device=device, dtype=dtype),
+                torch.empty((0, num_classes), device=device, dtype=dtype),
+                [],
+            )
 
-        all_features = []
+        class_keys = []
         for class_idx in valid_classes:
             valid_features = [item[0].squeeze() for item in cache[class_idx] if isinstance(item[0], torch.Tensor)]
             if valid_features:
-                stacked_features = torch.stack(valid_features, dim=0)  # [NumItems, FeatureDim]
-                if stacked_features.dim() != 2:
-                    print(f"Warning: Invalid feature shape in cache for class {class_idx}: {stacked_features.shape}")
-                    continue
-                all_features.append(stacked_features)
+                class_keys.append(torch.mean(torch.stack(valid_features, dim=0), dim=0))
 
-        if not all_features:
-            return (torch.empty((image_features.shape[1], 0), device=image_features.device, dtype=image_features.dtype),
-                    torch.empty((0, clip_weights.size(1)), device=image_features.device, dtype=torch.half), [])
+        if not class_keys:
+            return (
+                torch.empty((image_features.shape[1], 0), device=device, dtype=dtype),
+                torch.empty((0, num_classes), device=device, dtype=dtype),
+                [],
+            )
 
-        class_keys = [torch.mean(features, dim=0, keepdim=True).squeeze(0) for features in all_features]  # 确保 [FeatureDim]
-        if class_keys:
-            cache_keys = torch.stack(class_keys, dim=0)  # [NumCachedClasses, FeatureDim]
-            cache_keys = cache_keys.permute(1, 0)  # [FeatureDim, NumCachedClasses]
-        else:
-            cache_keys = torch.empty((image_features.shape[1], 0), device=image_features.device, dtype=image_features.dtype)
-
-        cache_values = F.one_hot(torch.tensor(valid_classes, device=image_features.device),
-                                num_classes=clip_weights.size(1)).half()
-
+        cache_keys = torch.stack(class_keys, dim=0).permute(1, 0)  # [D, M]
+        cache_values = F.one_hot(
+            torch.tensor(valid_classes, dtype=torch.long, device=device),
+            num_classes=num_classes,
+        ).to(dtype=dtype)
         return cache_keys, cache_values, valid_classes
 
-# Function to compute logits based on positive cache affinity
-def compute_cache_logits(image_features, cache_keys, cache_values, alpha, beta, clip_weights):
-    """Computes logits based on affinity to positive cache keys."""
-    # Handle case where no cache keys exist
-    if cache_keys.numel() == 0 or cache_keys.shape[1] == 0:
-        batch_size = image_features.shape[0]; num_classes = clip_weights.shape[1]
-        return torch.zeros((batch_size, num_classes), device=image_features.device, dtype=image_features.dtype)
 
-    # Calculate affinity: [BatchSize, FeatureDim] @ [FeatureDim, NumCachedClasses] -> [BatchSize, NumCachedClasses]
-    affinity = image_features @ cache_keys
+def compute_cache_affinity(
+    image_features: torch.Tensor,
+    cache_keys: Optional[torch.Tensor],
+    cache_values: Optional[torch.Tensor],
+    alpha: float,
+    beta: float,
+    num_classes: int,
+) -> torch.Tensor:
+    """Computes visual prototype affinity response: alpha * exp(-beta * (1 - f_v @ P_v)) @ V."""
+    if cache_keys is None or cache_keys.numel() == 0 or cache_keys.shape[1] == 0:
+        return torch.zeros(
+            (image_features.shape[0], num_classes),
+            device=image_features.device,
+            dtype=image_features.dtype,
+        )
+    affinity = image_features @ cache_keys  # [B, M]
+    if cache_values is None or affinity.shape[1] != cache_values.shape[0]:
+        return torch.zeros(
+            (image_features.shape[0], num_classes),
+            device=image_features.device,
+            dtype=image_features.dtype,
+        )
+    return alpha * torch.exp((-1.0) * (beta - beta * affinity)) @ cache_values
 
-    # Check shape consistency before calculating logits
-    # cache_values shape should be [NumCachedClasses, NumTotalClasses]
-    if affinity.shape[1] != cache_values.shape[0]:
-         print(f"Warning: Shape mismatch for cache logits. Affinity: {affinity.shape}, Values: {cache_values.shape}")
-         batch_size = image_features.shape[0]; num_classes = clip_weights.shape[1]
-         return torch.zeros((batch_size, num_classes), device=image_features.device, dtype=image_features.dtype)
 
-    # Calculate cache logits: exp(...) @ cache_values -> [BatchSize, NumTotalClasses]
-    cache_logits = ((-1) * (beta - beta * affinity)).exp() @ cache_values
-    return alpha * cache_logits
-
-# =============================================================================
-# Network Modules
-# =============================================================================
 class TextResidue(nn.Module):
-    """Adds a learnable residual to text features (CLIP weights)."""
-    def __init__(self, clip_weights):
-        super(TextResidue, self).__init__()
-        self.feat_dim, self.cate_num = clip_weights.shape
-        # Initialize residual on CUDA, assuming half precision
-        self.residual = nn.Parameter(torch.zeros([self.feat_dim, self.cate_num], dtype=torch.half, device='cuda'), requires_grad=True)
+    """Zero-initialized learnable text prototype residual Delta P_t (Eq. 4)."""
 
-    def forward(self, x):
-        # Add residual and re-normalize
-        new_clip_weights = x.clone() + self.residual # Use clone to avoid modifying original weights inplace
-        new_clip_weights = F.normalize(new_clip_weights, dim=0) # Normalize along feature dimension
-        return new_clip_weights
+    def __init__(self, clip_weights: torch.Tensor):
+        super().__init__()
+        self.feat_dim, self.cate_num = clip_weights.shape
+        self.residual = nn.Parameter(
+            torch.zeros(
+                [self.feat_dim, self.cate_num],
+                dtype=clip_weights.dtype,
+                device=clip_weights.device,
+            ),
+            requires_grad=True,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.normalize(x.clone() + self.residual, dim=0)
+
 
 class PositiveCacheResidue(nn.Module):
-    """Adds a learnable residual to positive cache keys."""
-    def __init__(self, pos_cache_keys):
-        super(PositiveCacheResidue, self).__init__()
-        # Initialize only if valid cache keys are provided
+    """Zero-initialized learnable visual prototype residual Delta P_v (Eq. 4)."""
+
+    def __init__(self, pos_cache_keys: torch.Tensor):
+        super().__init__()
         if isinstance(pos_cache_keys, torch.Tensor) and pos_cache_keys.ndim == 2 and pos_cache_keys.shape[1] > 0:
             self.feat_dim, self.cache_size = pos_cache_keys.shape
-            # Initialize residual parameter
-            self.residual = nn.Parameter(torch.zeros([self.feat_dim, self.cache_size], dtype=torch.half, device='cuda'), requires_grad=True)
+            self.residual = nn.Parameter(
+                torch.zeros(
+                    [self.feat_dim, self.cache_size],
+                    dtype=pos_cache_keys.dtype,
+                    device=pos_cache_keys.device,
+                ),
+                requires_grad=True,
+            )
         else:
-            # Inactive state if keys are invalid or empty
-            # print(f"Warning: Invalid pos_cache_keys for PositiveCacheResidue. Module inactive.")
             self.feat_dim, self.cache_size = 0, 0
-            # Register as buffer to avoid issues with state_dict/optimizer
-            self.register_buffer('residual', torch.zeros([0, 0], dtype=torch.half, device='cuda'), persistent=False)
+            self.register_buffer("residual", torch.zeros([0, 0]), persistent=False)
 
-    def forward(self, x):
-        # Check if module is active and input shape matches
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.cache_size == 0 or not isinstance(self.residual, nn.Parameter) or x.shape[1] != self.cache_size:
-            return x # Return input unchanged
+            return x
+        return F.normalize(x.clone() + self.residual, dim=0)
 
-        # Add residual and re-normalize
-        new_pos_cache_keys = x.clone() + self.residual
-        new_pos_cache_keys = F.normalize(new_pos_cache_keys, dim=0) # Normalize along feature dimension
-        return new_pos_cache_keys
-
-class SmoothCrossEntropy(nn.Module):
-    """Implements Cross Entropy with Label Smoothing."""
-    def __init__(self, alpha=0.0):
-        super(SmoothCrossEntropy, self).__init__()
-        self.alpha = alpha # Smoothing factor
-
-    def forward(self, logits, labels):
-        num_classes = logits.shape[-1]
-        if num_classes == 0: return torch.tensor(0.0, device=logits.device) # Handle no classes case
-
-        alpha_div_k = self.alpha / num_classes
-        # Create smoothed target probabilities
-        target_probs = F.one_hot(labels, num_classes=num_classes).float() * (1. - self.alpha) + alpha_div_k
-        # Calculate cross entropy loss using log_softmax for numerical stability
-        loss = -(target_probs * torch.log_softmax(logits, dim=-1)).sum(dim=-1)
-        return loss.mean() # Return mean loss over the batch
 
 # =============================================================================
-# ECE Calculation Function
+# Evaluation Metrics (ECE and Exact O(N log N) OSCR-AU)
 # =============================================================================
-def calculate_ece(preds, confs, labels, n_bins=15):
-    """
-    Calculates the Expected Calibration Error (ECE).
 
-    Args:
-        preds (list or np.array): List of predicted labels.
-        confs (list or np.array): List of confidence scores for the predictions.
-        labels (list or np.array): List of true labels.
-        n_bins (int): Number of bins to use for ECE calculation.
-
-    Returns:
-        float: The calculated ECE value.
-    """
-    preds = np.array(preds)
-    confs = np.array(confs)
-    labels = np.array(labels)
-
-    if len(preds) == 0:
+def calculate_ece(
+    preds: Sequence[int],
+    confs: Sequence[float],
+    labels: Sequence[int],
+    n_bins: int = 15,
+) -> float:
+    """Calculates Expected Calibration Error (ECE) on in-distribution predictions."""
+    preds_arr = np.asarray(preds, dtype=np.int64)
+    confs_arr = np.asarray(confs, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.int64)
+    if preds_arr.size == 0:
         return 0.0
 
-    # Create bins
-    bin_boundaries = np.linspace(0, 1, n_bins + 1)
-    bin_lowers = bin_boundaries[:-1]
-    bin_uppers = bin_boundaries[1:]
-
+    bin_boundaries = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
-    for bin_lower, bin_upper in zip(bin_lowers, bin_uppers):
-        # Find samples that fall into the current bin
-        in_bin = (confs > bin_lower) & (confs <= bin_upper)
-        prop_in_bin = np.mean(in_bin)
+    for bin_lower, bin_upper in zip(bin_boundaries[:-1], bin_boundaries[1:]):
+        in_bin = (confs_arr > bin_lower) & (confs_arr <= bin_upper)
+        prop_in_bin = float(np.mean(in_bin))
+        if prop_in_bin > 0.0:
+            acc_in_bin = float(np.mean(preds_arr[in_bin] == labels_arr[in_bin]))
+            avg_conf_in_bin = float(np.mean(confs_arr[in_bin]))
+            ece += abs(avg_conf_in_bin - acc_in_bin) * prop_in_bin
+    return float(ece)
 
-        if prop_in_bin > 0:
-            # Calculate accuracy of the bin
-            accuracy_in_bin = np.mean(preds[in_bin] == labels[in_bin])
-            # Calculate average confidence of the bin
-            avg_confidence_in_bin = np.mean(confs[in_bin])
-            # Add to ECE
-            ece += np.abs(avg_confidence_in_bin - accuracy_in_bin) * prop_in_bin
-            
-    return ece
 
-# =============================================================================
-# OSCR-AU function
-# =============================================================================
-def get_oscr_au(score_ind, score_ood, pred, y_ind):
+def get_oscr_au(
+    score_ind: Sequence[float],
+    score_ood: Sequence[float],
+    pred: Sequence[int],
+    y_ind: Sequence[int],
+) -> float:
+    """Calculates exact Area Under the Open-Set Classification Rate curve (OSCR-AU).
+
+    Assumes higher openness score indicates more OOD-like samples (predicted ID iff score < t).
     """
-    Calculates the Area Under the Correct Classification Rate vs. False Positive Rate Curve (OSCR-AU).
-    This is a corrected version aligned with the conceptual goal of UniEnt's metric.
-    
-    Args:
-        score_ind (list or np.array): OOD scores for in-distribution samples. 
-                                      IMPORTANT: Assumes HIGHER score means MORE OOD-like.
-        score_ood (list or np.array): OOD scores for out-of-distribution samples.
-        pred (list or np.array): Predicted labels for in-distribution samples.
-        y_ind (list or np.array): True labels for in-distribution samples.
-    """
-    score_ind = np.array(score_ind)
-    score_ood = np.array(score_ood)
-    pred = np.array(pred)
-    y_ind = np.array(y_ind)
-
-    # Check for empty inputs, which would lead to errors
-    if len(score_ind) == 0 or len(score_ood) == 0:
+    s_id = np.asarray(score_ind, dtype=np.float64)
+    s_ood = np.asarray(score_ood, dtype=np.float64)
+    p_id = np.asarray(pred, dtype=np.int64)
+    y_id = np.asarray(y_ind, dtype=np.int64)
+    if s_id.size == 0 or s_ood.size == 0:
         return 0.0
 
-    # Combine all scores to define the thresholds we will iterate over
-    all_scores = np.concatenate([score_ind, score_ood])
-    # Get unique thresholds, sorted from high to low. Add a point beyond max for the (0,0) point.
-    thresholds = np.unique(all_scores)
-    thresholds = np.append(thresholds, thresholds.max() + 1)
-    thresholds = np.sort(thresholds)[::-1] # Sort descending
+    thresholds = np.unique(np.concatenate([s_id, s_ood]))
+    thresholds = np.append(thresholds, float(thresholds[-1]) + 1.0)
+    correct_scores = np.sort(s_id[p_id == y_id])
+    ood_sorted = np.sort(s_ood)
+    ccr = np.searchsorted(correct_scores, thresholds, side="left") / float(s_id.size)
+    fpr = np.searchsorted(ood_sorted, thresholds, side="left") / float(s_ood.size)
+    return float(metrics.auc(fpr, ccr))
 
-    # Lists to store the points on the CCR vs FPR curve
-    ccr_values = []
-    fpr_values = []
-
-    # Get total number of ID samples for CCR calculation
-    num_id_samples = len(score_ind)
-
-    # UniEnt's FPR definition: OOD samples misclassified as ID
-    # Our score: HIGHER = MORE OOD. So "predicted as ID" means score is LOW.
-    # Therefore, we check `score_ood < t`.
-    num_ood_samples = len(score_ood)
-
-    for t in thresholds:
-        # Calculate CCR: ID samples correctly classified AND predicted as ID
-        # Predicted as ID means score < t
-        correctly_classified_mask = (pred == y_ind)
-        predicted_as_id_mask = (score_ind < t)
-        ccr = np.sum(correctly_classified_mask & predicted_as_id_mask) / num_id_samples
-        ccr_values.append(ccr)
-
-        # Calculate FPR: OOD samples misclassified as ID
-        # Predicted as ID means score < t
-        fpr = np.sum(score_ood < t) / num_ood_samples
-        fpr_values.append(fpr)
-    
-    # Ensure the curve starts at (0,0) and is monotonic
-    # We can use sklearn.metrics.auc which handles this robustly.
-    # The x-axis is FPR, y-axis is CCR.
-    oscr_au = metrics.auc(fpr_values, ccr_values)
-    
-    # The value should be between 0 and 1.
-    return oscr_au
 
 # =============================================================================
-# Main Test Function (run_protodcs) - MODIFIED
+# Online ProtoDCS Adaptation Engine (Algorithm 1)
 # =============================================================================
-def run_protodcs(cfg, loader, clip_model, clip_weights, dataset_name, known_indices):
-    """Runs the test-time adaptation and evaluation using Sliding Window GMM-os with Optimization Scheme A."""
-    # Modern way for autocast, enables only if CUDA is available
-    with torch.amp.autocast(device_type='cuda', dtype=torch.float16, enabled=torch.cuda.is_available()):
-        # --- Start: Initializations ---
-        pos_cache = {}
-        visual_buffer = {}
-        correct_predictions_total = 0
-        total_samples_processed = 0
-        total_id_samples = 0
-        total_ood_samples = 0
-        csid_acc = 0
-        ood_fp = 0
-        ood_fn = 0
-        K_known = clip_weights.size(1) # Number of known classes
 
-        # --- Data Collection ---
-        collected_is_known = [] # For true known/unknown status of all samples (0 or 1)
-        collected_os_scores_final = [] # For final OS scores (after TTA) of all samples
+class ProtoDCSAdapter:
+    """Stateful online ProtoDCS test-time adapter executing Algorithm 1 per test sample."""
 
-        collected_os_scores_ind_final = []
-        collected_os_scores_ood_final = []
-        collected_preds_ind_final = []
-        collected_true_labels_ind_final = []
+    def __init__(self, cfg: Dict[str, Any], clip_weights_init: torch.Tensor):
+        self.cfg = cfg
+        pos_cfg = cfg.get("positive", {})
+        strategy_cfg = cfg.get("strategy_params", {})
+        lr_cfg = cfg.get("learning_rate", {})
 
-        # --- ece calculation collections ---
-        collected_preds_for_ece = []
-        collected_confs_for_ece = []
-        collected_labels_for_ece = []
+        self.scenario = str(cfg.get("scenario_type", "open-set"))
+        self.is_open_set = self.scenario == "open-set"
 
+        # Visual cache parameters
+        self.pos_enabled = bool(pos_cfg.get("enabled", True))
+        self.shot_capacity = int(pos_cfg.get("shot_capacity", 5))
+        self.alpha = float(pos_cfg.get("alpha", 0.5))
+        self.beta = float(pos_cfg.get("beta", 9.5))
+        self.similarity_threshold = float(strategy_cfg.get("similarity_threshold", 0.9))
 
-        # --- Start: Config Loading ---
-        pos_cfg = cfg.get('positive', {})
-        lr_cfg = cfg.get('learning_rate', {})
-        strategy_cfg = cfg.get('strategy_params', {})
-        scenario = cfg.get('scenario_type', 'open-set')
-        is_open_set_scenario = (scenario == 'open-set')
-        print(f"Running in SCENARIO: {'Open-Set' if is_open_set_scenario else 'Close-Set'}")
+        # Stage 1: First-Check dynamic percentile thresholds
+        self.window_size_ab = int(strategy_cfg.get("window_size_ab", 100))
+        self.min_samples_ab = int(strategy_cfg.get("min_samples_ab", 100))
+        self.update_ab_every_n_steps = int(strategy_cfg.get("update_ab_every_n_steps", 1))
+        self.percentile_a = float(strategy_cfg.get("percentile_a", 30.0))
+        self.percentile_b = float(strategy_cfg.get("percentile_b", 60.0))
+        self.fallback_thresh_a = float(strategy_cfg.get("fallback_thresh_a", 0.3))
+        self.fallback_thresh_b = float(strategy_cfg.get("fallback_thresh_b", 0.6))
 
-        pos_params = {
-            'shot_capacity': pos_cfg.get('shot_capacity', 5),
-            'alpha': pos_cfg.get('alpha', 0.5),
-            'beta': pos_cfg.get('beta', 8.0)
-        }
+        # Stage 2: EDUA optimization hyperparameters
+        self.lr_text = float(lr_cfg.get("text", 2.5e-4))
+        self.lr_image = float(lr_cfg.get("image", 7.5e-3))
+        self.lambda_au = float(lr_cfg.get("lambda_au", 1.0))
+        self.lambda_align = float(lr_cfg.get("lambda_align", 0.2))
+        self.infonce_temp = float(lr_cfg.get("infonce_temp", 0.01))
+        self.adam_eps = float(lr_cfg.get("adam_eps", 1e-3))
+        self.weight_decay = float(lr_cfg.get("weight_decay", 0.1))
 
-        similarity_threshold = strategy_cfg.get('similarity_threshold', 0.9)
-        come_tau = strategy_cfg.get('come_tau', 1.0)
-        dynamic_threshold_base = strategy_cfg.get('dynamic_threshold_base', 0.1)
-        align_threshold = strategy_cfg.get('align_threshold', 0.5)
-        max_buffer_per_class = strategy_cfg.get('max_buffer_per_class', 4)
-        buffer_limit = strategy_cfg.get('buffer_limit', 100)
-        global_update_threshold_factor = strategy_cfg.get('global_update_threshold_factor', 0.1)
+        # Stage 3: Final-Verification sliding-window 2-component GMM
+        self.window_size_c = int(strategy_cfg.get("window_size_c", 100))
+        self.min_samples_gmm = int(strategy_cfg.get("min_samples_for_gmm", 100))
+        self.gmm_refit_interval = int(strategy_cfg.get("gmm_refit_interval", 100))
+        self.gmm_ood_prob_threshold = float(strategy_cfg.get("gmm_ood_probability_threshold", 0.5))
+        self.fallback_os_threshold = float(strategy_cfg.get("fallback_os_threshold", 0.7))
+        self.gmm_tol = float(strategy_cfg.get("gmm_convergence_tol", 1e-5))
+        self.gmm_n_init = int(strategy_cfg.get("gmm_n_init", 3))
 
-        # Sliding Window GMM-os Parameters
-        window_size = strategy_cfg.get('window_size_C', 500) # from your log
-        min_samples_for_gmm = strategy_cfg.get('min_samples_for_gmm_C', 500) # from your log
-        gmm_ood_probability_threshold = strategy_cfg.get('gmm_ood_probability_threshold', 0.5)
-        initial_os_threshold_C_fallback = strategy_cfg.get('initial_os_threshold_C_fallback', 0.76)
-        gmm_convergence_tol = strategy_cfg.get('gmm_convergence_tol', 1e-05) # from your log
-        gmm_n_init = strategy_cfg.get('gmm_n_init', 3)
+        # Stage 4: Adaptive quality gate & conservative text CMA
+        self.quality_gate_warmup = int(strategy_cfg.get("quality_gate_warmup", 100))
+        self.quality_gate_percentile = float(strategy_cfg.get("quality_gate_percentile", 30.0))
+        self.quality_gate_ema_gamma = float(strategy_cfg.get("quality_gate_ema_gamma", 0.01))
+        self.cma_prior_count = int(strategy_cfg.get("cma_prior_count", 1))
 
-        # Parameters for Dynamic Thresholds A and B
-        initial_conservative_os_threshold_A_fallback = strategy_cfg.get('initial_thresh_A_fallback', 0.05)
-        initial_ood_detection_threshold_B_fallback = strategy_cfg.get('initial_thresh_B_fallback', 0.3)
-        current_dynamic_threshold_A = initial_conservative_os_threshold_A_fallback
-        current_dynamic_threshold_B = initial_ood_detection_threshold_B_fallback
-        percentile_A_dynamic = strategy_cfg.get('percentile_A_dynamic', 1)
-        p_ID_estimate_for_B = strategy_cfg.get('p_ID_estimate_for_B', 0.05)
-        dynamic_thresh_AB_window_size = strategy_cfg.get('dynamic_thresh_AB_window_size', 200)
-        min_samples_for_dynamic_AB = strategy_cfg.get('min_samples_for_dynamic_AB', 100)
-        update_AB_every_n_steps = strategy_cfg.get('update_AB_every_n_steps', 10)
-        # --- End: Config Loading ---
+        # Online state
+        self.clip_weights_global = clip_weights_init.detach().clone().float()
+        self.k_known = self.clip_weights_global.size(1)
+        self.pos_cache: Dict[int, List[List[torch.Tensor]]] = {}
+        self.num_avg = self.cma_prior_count
+        self.step_idx = 0
 
-        # --- Start: Global Weights and State / Sliding Window Init ---
-        clip_weights_global = clip_weights.clone()
-        num_avg = 0
-        total_steps = len(loader)
-        pos_cache_residue = None
-        os_scores_window_for_C = deque(maxlen=window_size)
-        current_dynamic_os_threshold_C = initial_os_threshold_C_fallback
-        last_valid_dynamic_threshold_C = initial_os_threshold_C_fallback
-        gmm_C_model = None
-        gmm_refit_interval = strategy_cfg.get('gmm_refit_interval', 100)
-        samples_since_last_gmm_refit = 0
-        gmm_fit_counter = 0
-        initial_os_scores_window_for_AB = deque(maxlen=dynamic_thresh_AB_window_size)
-        # --- End: Global Weights and State / Sliding Window Init ---
+        self.initial_os_window: deque = deque(maxlen=self.window_size_ab)
+        self.current_thresh_a = self.fallback_thresh_a
+        self.current_thresh_b = self.fallback_thresh_b
 
+        self.final_os_window: deque = deque(maxlen=self.window_size_c)
+        self.current_thresh_c = self.fallback_os_threshold
+        self.last_valid_thresh_c = self.fallback_os_threshold
+        self.gmm_model: Optional[GaussianMixture] = None
+        self.samples_since_gmm_refit = 0
+        self.gmm_fit_counter = 0
 
-        # === Start: Main Processing Loop ===
-        for i, (images, target) in enumerate(tqdm(loader, desc=f'Testing {dataset_name} (Scheme A)')):
+        self.q_gate_warmup_aus: List[float] = []
+        self.q_gate_theta_q: Optional[float] = None
 
-            total_samples_processed += 1
-            true_label = target.item()
-            is_known_sample_bool = true_label in known_indices # Boolean for logic
-            is_known_sample_int = 1 if is_known_sample_bool else 0
+        # Runtime counters
+        self.text_id_updates = 0
+        self.cache_s1_updates = 0
+        self.opt_steps = 0
 
-            if is_known_sample_bool:
-                total_id_samples += 1
-            else:
-                total_ood_samples += 1
+    def step(self, image_features: torch.Tensor) -> Dict[str, Any]:
+        """Processes a single test sample feature vector `[1, D]` and updates online state."""
+        feat = image_features.detach().float()
+        if feat.ndim == 1:
+            feat = feat.unsqueeze(0)
 
-            # --- 【1】MODIFIED: Get Initial Predictions and Calculate INITIAL OS_SCORE ---
-            clip_weights_local_initial = clip_weights_global.clone().detach()
-            initial_image_features, initial_logits_for_cache, initial_pred_known_index, os_score_final = get_clip_logits(images, clip_model, clip_weights_local_initial)
+        i = self.step_idx
+        self.step_idx += 1
 
-            initial_feature_for_sim = initial_image_features.squeeze(0) # Assumes batch size 1 from get_clip_logits output
-            initial_cos_sim_text = F.cosine_similarity(initial_feature_for_sim.unsqueeze(0), clip_weights_local_initial.T, dim=1)
-            initial_max_cos_sim_text, _ = initial_cos_sim_text.max(dim=0)
+        # --- Stage 1: First-Check ---
+        clip_weights_local = self.clip_weights_global.clone().detach()
+        raw_cos_init = feat @ clip_weights_local  # [1, K]
+        initial_logits = 100.0 * raw_cos_init
+        initial_pred = int(initial_logits.topk(1, 1, True, True)[1].item())
 
-            # Prepare image_features for cache_key_value call (it expects [Batch, Dim])
-            image_features_for_cache_interaction = initial_image_features # Already [1, D] from get_clip_logits
-            if image_features_for_cache_interaction.ndim == 1: # Should not happen if get_clip_logits returns [1,D]
-                image_features_for_cache_interaction = image_features_for_cache_interaction.unsqueeze(0)
+        initial_cos_sim = F.cosine_similarity(feat, clip_weights_local.t(), dim=1)
+        os_score_initial = float((1.0 - initial_cos_sim.max(dim=0).values).item())
 
-            os_score_initial_tensor = 1.0 - initial_max_cos_sim_text
+        if self.is_open_set:
+            if np.isfinite(os_score_initial):
+                self.initial_os_window.append(os_score_initial)
+            if (i + 1) % self.update_ab_every_n_steps == 0 and len(self.initial_os_window) >= self.min_samples_ab:
+                w_np = np.array(self.initial_os_window, dtype=np.float64)
+                w_fin = w_np[np.isfinite(w_np)]
+                if w_fin.size >= self.min_samples_ab:
+                    self.current_thresh_a = float(np.percentile(w_fin, self.percentile_a))
+                    self.current_thresh_b = float(np.percentile(w_fin, self.percentile_b))
+                else:
+                    self.current_thresh_a = self.fallback_thresh_a
+                    self.current_thresh_b = self.fallback_thresh_b
 
-            os_score_initial = os_score_initial_tensor.item()
-            
-            # Accumulate for overall and periodic plotting
-            collected_is_known.append(is_known_sample_int) # Use the 0/1 integer version
+        # Diversity-aware visual cache admission
+        if self.pos_enabled:
+            admit_cache = (not self.is_open_set) or (os_score_initial < self.current_thresh_a)
+            if admit_cache:
+                update_cache(
+                    self.pos_cache,
+                    initial_pred,
+                    [feat, raw_cos_init],
+                    shot_capacity=self.shot_capacity,
+                    similarity_threshold=self.similarity_threshold,
+                    lambda_au=self.lambda_au,
+                )
+                self.cache_s1_updates += 1
 
-            # --- Update Window and Calculate Dynamic Thresholds A and B ---
-            if is_open_set_scenario: # Dynamic A & B enabled (can be made configurable if needed)
-                if np.isfinite(os_score_initial):
-                    initial_os_scores_window_for_AB.append(os_score_initial)
+            pos_cache_keys, pos_cache_values, cached_classes = cache_key_value(
+                feat, self.pos_cache, clip_weights_local
+            )
+            pos_cache_residue = (
+                PositiveCacheResidue(pos_cache_keys)
+                if (pos_cache_keys.numel() > 0 and pos_cache_keys.shape[1] > 0)
+                else None
+            )
+        else:
+            pos_cache_keys, pos_cache_values, cached_classes, pos_cache_residue = None, None, [], None
 
-                if (i + 1) % update_AB_every_n_steps == 0 and len(initial_os_scores_window_for_AB) >= min_samples_for_dynamic_AB:
-                    window_data_AB_np = np.array(initial_os_scores_window_for_AB)
-                    window_data_AB_np_finite = window_data_AB_np[np.isfinite(window_data_AB_np)]
+        # --- Stage 2: EDUA Temporary Prototype Simulation ---
+        text_residue = TextResidue(clip_weights_local)
+        is_first_check_ood = self.is_open_set and (os_score_initial >= self.current_thresh_b)
 
-                    if window_data_AB_np_finite.size >= min_samples_for_dynamic_AB:
-                        try:
-                            current_dynamic_threshold_A = np.percentile(window_data_AB_np_finite, percentile_A_dynamic)
-                        except IndexError:
-                            current_dynamic_threshold_A = initial_conservative_os_threshold_A_fallback
-                        try:
-                            sorted_scores_AB = np.sort(window_data_AB_np_finite)
-                            idx_B = min(int(len(sorted_scores_AB) * p_ID_estimate_for_B), len(sorted_scores_AB) - 1)
-                            current_dynamic_threshold_B = sorted_scores_AB[idx_B]
-                        except IndexError:
-                            current_dynamic_threshold_B = initial_ood_detection_threshold_B_fallback
-                    else:
-                        current_dynamic_threshold_A = initial_conservative_os_threshold_A_fallback
-                        current_dynamic_threshold_B = initial_ood_detection_threshold_B_fallback
-            # --- END 【1】MODIFIED ---
+        if not is_first_check_ood:
+            text_residue.train()
+            has_active_v_res = (
+                self.pos_enabled
+                and pos_cache_keys is not None
+                and pos_cache_values is not None
+                and pos_cache_residue is not None
+                and pos_cache_residue.cache_size > 0
+                and pos_cache_residue.cache_size == pos_cache_keys.shape[1]
+                and isinstance(pos_cache_residue.residual, nn.Parameter)
+            )
+            if has_active_v_res:
+                pos_cache_residue.train()
 
-            # --- 【2】MODIFIED: Conditional Initial Positive Cache Update ---
-            # pos_params dictionary is already defined earlier
-            if pos_cfg.get('enabled', False):
-                should_update_cache_os_A_check = True # Default for close-set (always pass this check)
-                if is_open_set_scenario:
-                    should_update_cache_os_A_check = (os_score_initial < current_dynamic_threshold_A)
-                if should_update_cache_os_A_check:
-                    update_cache(pos_cache, initial_pred_known_index, [initial_image_features, initial_logits_for_cache],
-                                 pos_params['shot_capacity'], similarity_threshold=similarity_threshold)
+            new_clip_weights = text_residue(clip_weights_local)
+            raw_cos_opt = feat @ new_clip_weights
 
-                # Prepare features for cache_key_value, ensuring it's [Batch, Dim]
-                if initial_image_features.ndim == 1: 
-                    image_features_for_cache_prep = initial_image_features.unsqueeze(0)
-                else: 
-                    image_features_for_cache_prep = initial_image_features
-                
-                pos_cache_keys, pos_cache_values, all_classes_in_cache = cache_key_value(
-                    image_features_for_cache_prep, pos_cache,
-                    pos_params['alpha'], pos_params['beta'],
-                    clip_weights # Using original full clip_weights from function args
+            cache_affinity_opt = None
+            new_pos_cache_keys = None
+            if has_active_v_res:
+                new_pos_cache_keys = pos_cache_residue(pos_cache_keys)
+                cache_affinity_opt = compute_cache_affinity(
+                    feat, new_pos_cache_keys, pos_cache_values, self.alpha, self.beta, self.k_known
                 )
 
-                if pos_cache_keys.numel() > 0 and pos_cache_keys.shape[1] > 0:
-                    if pos_cache_residue is None or pos_cache_residue.cache_size != pos_cache_keys.shape[1]:
-                        pos_cache_residue = PositiveCacheResidue(pos_cache_keys)
-                else:
-                    pos_cache_residue = None
+            ev_logits = raw_cos_opt + cache_affinity_opt if cache_affinity_opt is not None else raw_cos_opt
+            edua_metrics = calculate_edua_uncertainty(ev_logits, lambda_au=self.lambda_au)
+            loss_components = [edua_metrics["total_uncertainty"]]
 
-            else:
-                 pos_cache_keys, pos_cache_values, all_classes_in_cache, pos_cache_residue = None, None, [], None
-            # --- END 【2】MODIFIED ---
-
-            # --- 【3】MODIFIED: Online Optimization with Conditional Loss ---
-            clip_weights_local_for_opt = clip_weights_global.clone().detach()
-            text_residue = TextResidue(clip_weights_local_for_opt)
-
-            steps = 1 # Typically 1 step of optimization per sample
-            for _ in range(steps):
-                text_residue.train()
-                if pos_cfg.get('enabled', False) and pos_cache_residue is not None and pos_cache_residue.cache_size > 0 and isinstance(pos_cache_residue.residual, nn.Parameter):
-                    pos_cache_residue.train()
-
-                # --- A. Recalculate logits with trainable components ---
-                new_clip_weights_opt = text_residue(clip_weights_local_for_opt)
-                final_logits_opt = 100. * initial_image_features @ new_clip_weights_opt
-
-                if pos_cfg.get('enabled', False) and pos_cache_keys is not None and pos_cache_values is not None and pos_cache_residue is not None and pos_cache_residue.cache_size > 0:
-                    if pos_cache_residue.cache_size == pos_cache_keys.shape[1] and isinstance(pos_cache_residue.residual, nn.Parameter):
-                        new_pos_cache_keys_opt = pos_cache_residue(pos_cache_keys)
-                        # Ensure image_features_batch_opt is [Batch, Dim]
-                        if initial_image_features.ndim == 1: 
-                            image_features_batch_opt = initial_image_features.unsqueeze(0)
-                        else: 
-                            image_features_batch_opt = initial_image_features
-                        final_logits_opt += compute_cache_logits(image_features_batch_opt, new_pos_cache_keys_opt, pos_cache_values, pos_params['alpha'], pos_params['beta'], clip_weights)
-
-                norm_final_opt = torch.norm(final_logits_opt, p=2, dim=-1, keepdim=True)
-                final_logits_opt = final_logits_opt / torch.clamp(norm_final_opt, min=1e-8) * norm_final_opt.detach() * max(come_tau, 1e-6)
-
-                # --- B. Calculate Uncertainties and Make Decisions ---
-                edl_metrics = calculate_edl_metrics_robust(final_logits_opt)
-                # au = edl_metrics['aleatoric_uncertainty']
-                # eu = edl_metrics['epistemic_uncertainty']
-                total = edl_metrics['total_entropy']
-
-                # OOD/ID Decision Logic
-                is_ood = is_open_set_scenario and (os_score_initial >= current_dynamic_threshold_B)
-
-                # --- C. Build the Loss based on the decision ---
-                loss_components = []
-
-                if not is_ood:
-                    # 1. Confidence Loss (minimize aleatoric uncertainty)
-                    loss_confidence = total
-                    loss_components.append(loss_confidence * lr_cfg.get('w_confidence', 1.0))
-
-                    # 2. Alignment Loss (InfoNCE between cache and text prototypes)
-                    if pos_cfg.get('enabled', False) and pos_cache_keys is not None and pos_cache_values is not None and pos_cache_residue is not None and pos_cache_residue.cache_size > 0 and all_classes_in_cache: # `all_classes_in_cache` check
-                        if pos_cache_residue.cache_size == pos_cache_keys.shape[1] and isinstance(pos_cache_residue.residual, nn.Parameter):
-                            if 'new_pos_cache_keys_opt' not in locals() or new_pos_cache_keys_opt is None:
-                                new_pos_cache_keys_opt = pos_cache_residue(pos_cache_keys) # Ensure it's defined
-                            if all_classes_in_cache: # Redundant check if previous line ensures it
-                                try:
-                                    text_weights_for_align = new_clip_weights_opt[:, all_classes_in_cache]
-                                    if new_pos_cache_keys_opt.shape[1] == text_weights_for_align.shape[1] and new_pos_cache_keys_opt.shape[1] > 0:
-                                        image2text_loss = InfoNCELoss(new_pos_cache_keys_opt.T, text_weights_for_align.T)
-                                except IndexError: pass # Catch potential index errors if all_classes_in_cache is out of sync
-                        if 'image2text_loss' in locals():
-                            loss_components.append(image2text_loss * lr_cfg.get('w_alignment', 0.32))
-
-                if loss_components:
-                    loss = sum(loss_components)
-        
-                    if loss.requires_grad and loss.item() > 0:
-                        optimizer_params_list = [{'params': text_residue.parameters(), 'lr': lr_cfg.get('text', 1e-4), 'eps': 1e-3, 'weight_decay': 1e-1}]
-                        if pos_cfg.get('enabled', False) and pos_cache_residue is not None and pos_cache_residue.cache_size > 0:
-                            if pos_cache_residue.cache_size == pos_cache_keys.shape[1] and isinstance(pos_cache_residue.residual, nn.Parameter):
-                                optimizer_params_list.append({'params': pos_cache_residue.parameters(), 'lr': lr_cfg.get('image', 1e-4), 'eps': 1e-3, 'weight_decay': 1e-1})
-
-                        optimizer = torch.optim.AdamW(optimizer_params_list)
-                        optimizer.zero_grad()
-                        loss.backward()
-                        optimizer.step()
-            # --- END 【3】MODIFIED ---
-
-            # --- 【4】MODIFIED: Get Final Predictions and FINAL OS_SCORE ---
-            text_residue.eval()
-            if pos_cfg.get('enabled', False) and pos_cache_residue is not None: pos_cache_residue.eval()
-
-            with torch.no_grad():
-                eval_clip_weights_final = text_residue(clip_weights_local_for_opt)
-                eval_clip_logits_base_final = 100. * initial_image_features @ eval_clip_weights_final
-                eval_final_logits_combined = eval_clip_logits_base_final.clone()
-
-                if pos_cfg.get('enabled', False) and pos_cache_keys is not None and pos_cache_values is not None and pos_cache_residue is not None and pos_cache_residue.cache_size > 0:
-                    if pos_cache_residue.cache_size == pos_cache_keys.shape[1] and isinstance(pos_cache_residue.residual, nn.Parameter):
-                        eval_pos_cache_keys_final = pos_cache_residue(pos_cache_keys)
-                        if initial_image_features.ndim == 1: 
-                            eval_image_features_batch_final = initial_image_features.unsqueeze(0)
-                        else: 
-                            eval_image_features_batch_final = initial_image_features
-                        eval_final_logits_combined += compute_cache_logits(eval_image_features_batch_final, eval_pos_cache_keys_final, pos_cache_values, pos_params['alpha'], pos_params['beta'], clip_weights)
-
-                norm_eval_final = torch.norm(eval_final_logits_combined, p=2, dim=-1, keepdim=True)
-                eval_final_logits_combined = eval_final_logits_combined / torch.clamp(norm_eval_final, min=1e-8) * norm_eval_final.detach() * max(come_tau, 1e-6)
-
-                final_feature_for_sim = initial_image_features.squeeze(0)
-                final_cos_sim_text = F.cosine_similarity(final_feature_for_sim.unsqueeze(0), eval_clip_weights_final.T, dim=1)
-                final_max_cos_sim_text, _ = final_cos_sim_text.max(dim=0)
-                os_score_final_tensor = 1.0 - final_max_cos_sim_text # Original final OS score logic
-                os_score_final = os_score_final_tensor.item()
-            # --- END 【4】MODIFIED ---
-
-            final_classification_pred_index_for_unient_acc = eval_final_logits_combined.topk(1, 1, True, True)[1].item()
-            if is_known_sample_bool:  
-                if true_label == final_classification_pred_index_for_unient_acc:
-                    csid_acc += 1
-
-                # ece calculation data collection
-                final_probs = F.softmax(eval_final_logits_combined, dim=1)
-                confidence, _ = torch.max(final_probs, dim=1)
-
-                collected_preds_for_ece.append(final_classification_pred_index_for_unient_acc)
-                collected_confs_for_ece.append(confidence.item())
-                collected_labels_for_ece.append(true_label)
-
-            # --- 【5】MODIFIED: OOD Detection using Sliding Window GMM and Conditional Post-Processing ---
-            predicted_as_ood_final = False
-
-            if is_open_set_scenario:
-                if np.isfinite(os_score_final): # Only append finite scores to the window
-                    os_scores_window_for_C.append(os_score_final)
-                else:
-                    # Handle non-finite os_score_final for open-set if necessary, e.g., treat as OOD or use fallback
-                    print(f"Warning: Step {i}, Non-finite os_score_final ({os_score_final}) encountered in open-set mode. Applying fallback OOD prediction.")
-                    pass
-                samples_since_last_gmm_refit += 1
-
-                # --- Start: GMM Refitting Logic ---
-                if len(os_scores_window_for_C) >= min_samples_for_gmm and samples_since_last_gmm_refit >= gmm_refit_interval:
-                    samples_since_last_gmm_refit = 0
-                    gmm_fit_attempted_this_step = True
-                    gmm_fit_successful_this_step = False
-                    try:
-                        window_data_C = np.array(os_scores_window_for_C).reshape(-1, 1)
-                        finite_mask_C = np.isfinite(window_data_C).flatten()
-                        if np.sum(finite_mask_C) >= min_samples_for_gmm:
-                            window_data_finite_C = window_data_C[finite_mask_C]
-                            if window_data_finite_C.size >= 2: # GMM needs at least 2 samples
-                                temp_gmm_for_fitting = GaussianMixture(n_components=2, random_state=0, n_init=gmm_n_init, tol=gmm_convergence_tol, reg_covar=1e-6)
-                                temp_gmm_for_fitting.fit(window_data_finite_C)
-                                if temp_gmm_for_fitting.converged_:
-                                    gmm_C_model = temp_gmm_for_fitting
-                                    means_C_from_fit = gmm_C_model.means_.flatten()
-                                    if len(means_C_from_fit) == 2:
-                                        dynamic_threshold_C_candidate = (means_C_from_fit[0] + means_C_from_fit[1]) / 2.0
-                                        current_dynamic_os_threshold_C = dynamic_threshold_C_candidate
-                                        last_valid_dynamic_threshold_C = current_dynamic_os_threshold_C
-                                        gmm_fit_successful_this_step = True
-                                        gmm_fit_counter += 1
-                    except Exception as e: # Catch any GMM fitting error
-                        # print(f"GMM fitting error at step {i}: {e}") # Optional: for debugging
-                        pass # Keep using the last valid threshold
-                    if gmm_fit_attempted_this_step and not gmm_fit_successful_this_step:
-                        current_dynamic_os_threshold_C = last_valid_dynamic_threshold_C
-                else: # Not enough samples or not time to refit
-                    current_dynamic_os_threshold_C = last_valid_dynamic_threshold_C # Use last valid or fallback
-                # --- End: GMM Refitting Logic ---
-
-            # --- Start: OOD Prediction based on current sample ---
-            if np.isfinite(os_score_final):
-                if gmm_C_model is not None and hasattr(gmm_C_model, 'converged_') and gmm_C_model.converged_:
-                    try:
-                        current_sample_os_score_reshaped = np.array([[os_score_final]])
-                        probabilities_current_sample = gmm_C_model.predict_proba(current_sample_os_score_reshaped)[0]
-                        ood_component_index_in_proba = np.argmax(gmm_C_model.means_.flatten())
-                        prob_is_ood_current_sample = probabilities_current_sample[ood_component_index_in_proba]
-                        if prob_is_ood_current_sample > gmm_ood_probability_threshold:
-                            predicted_as_ood_final = True
-                    except Exception as e:
-                        predicted_as_ood_final = os_score_final >= current_dynamic_os_threshold_C
-                else:
-                    predicted_as_ood_final = os_score_final >= current_dynamic_os_threshold_C
-            else:
-                print(f"Warning: Step {i}, os_score_final ({os_score_final}) is non-finite. Predicting as OOD by default for safety in open-set.")
-                predicted_as_ood_final = True
-            # --- End: OOD Prediction ---
-
-            # Collect data for metrics (after final OOD prediction)
-            if is_open_set_scenario:
-                collected_os_scores_final.append(os_score_final)
-
-            # ---START OF MODIFICATIONS FOR POST-PROCESSING ----
-            if not predicted_as_ood_final: # If FINAL prediction is ID
-                model_pred_known_index_final = eval_final_logits_combined.topk(1, 1, True, True)[1].item()
-                if is_known_sample_bool: # If it's truly an ID sample
-                    if true_label == model_pred_known_index_final:
-                        correct_predictions_total += 1
-                        
-                # Visual buffer and global weight update logic (only for predicted ID samples)
-                final_loss_for_buffer = calculate_edl_metrics_robust(eval_final_logits_combined)['aleatoric_uncertainty']
-                dynamic_loss_thresh_for_buffer = dynamic_threshold_base * (1 - i / total_steps) + dynamic_threshold_base / 2
-                if final_loss_for_buffer < dynamic_loss_thresh_for_buffer:
-                    predicted_id_label_for_buffer = model_pred_known_index_final
-                    if predicted_id_label_for_buffer in all_classes_in_cache:
-                        cache_class_idx_buffer = all_classes_in_cache.index(predicted_id_label_for_buffer)
-                        if 'eval_pos_cache_keys_final' in locals() and eval_pos_cache_keys_final is not None and \
-                           cache_class_idx_buffer < eval_pos_cache_keys_final.shape[1]:
-                            avg_feature_buffer = eval_pos_cache_keys_final[:, cache_class_idx_buffer] * 0.9 + initial_image_features.mean(dim=0) * 0.1
-                            if predicted_id_label_for_buffer < eval_clip_weights_final.shape[1]:
-                                 align_loss_buf_check = InfoNCELoss(avg_feature_buffer.unsqueeze(0), eval_clip_weights_final[:, predicted_id_label_for_buffer].unsqueeze(0))
-                                 if align_loss_buf_check.item() < align_threshold:
-                                     if predicted_id_label_for_buffer not in visual_buffer: visual_buffer[predicted_id_label_for_buffer] = []
-                                     visual_buffer[predicted_id_label_for_buffer].append([avg_feature_buffer, eval_final_logits_combined])
-                                     if len(visual_buffer[predicted_id_label_for_buffer]) >= max_buffer_per_class:
-                                         valid_buf_items = [(vb_idx, item_vb) for vb_idx, item_vb in enumerate(visual_buffer[predicted_id_label_for_buffer]) if isinstance(item_vb[1], torch.Tensor)]
-                                         if valid_buf_items:
-                                            min_idx_vb_tuple = min(valid_buf_items, key=lambda x_vb: calculate_edl_metrics_robust(x_vb[1][1])['aleatoric_uncertainty'])
-                                            best_feat_loss_vb = visual_buffer[predicted_id_label_for_buffer][min_idx_vb_tuple[0]]
-                                            update_cache(pos_cache, predicted_id_label_for_buffer, best_feat_loss_vb,
-                                                          pos_params['shot_capacity'], similarity_threshold=similarity_threshold)
-                                            del visual_buffer[predicted_id_label_for_buffer][min_idx_vb_tuple[0]]
-                # Global Weight Update
-                if final_loss_for_buffer < global_update_threshold_factor:
-                    num_avg += 1
-                    clip_weights_global = clip_weights_global * (num_avg / (num_avg + 1)) + eval_clip_weights_final * (1 / (num_avg + 1))
-            else: # Predicted as OOD (final decision)
-                if not is_known_sample_bool: 
-                    correct_predictions_total += 1
-
-                ood_update_score = os_score_final - os_score_initial
-                ood_update_value_threshold = cfg.get('strategy_params', {}).get('ood_update_value_threshold', 0.0005)
-                if ood_update_score > ood_update_value_threshold:
-                    beta_ood_update = cfg.get('strategy_params', {}).get('ood_update_rate', 0.05)
-                    clip_weights_global += beta_ood_update * (eval_clip_weights_final - clip_weights_local_for_opt)
-                    clip_weights_global = F.normalize(clip_weights_global, p=2, dim=0)
-            # --- END 【5】MODIFIED Conditional Post-Processing ---
-
-            if is_open_set_scenario:
-                ood_fp += predicted_as_ood_final and is_known_sample_bool
-                ood_fn += not predicted_as_ood_final and not is_known_sample_bool
-
-            # Periodic buffer flush
-            if pos_cfg.get('enabled', False) and i > 0 and (i + 1) % buffer_limit == 0 and visual_buffer:
-                for id_pred_key_flush in list(visual_buffer.keys()): # Iterate over a copy of keys
-                    if visual_buffer.get(id_pred_key_flush): # Check if key still exists
-                         valid_flush_items = [(vf_idx, item_vf) for vf_idx, item_vf in enumerate(visual_buffer[id_pred_key_flush]) if isinstance(item_vf[1], torch.Tensor)]
-                         if valid_flush_items:
-                            min_idx_vf_tuple = min(valid_flush_items, key=lambda x_vf: calculate_edl_metrics_robust(x_vf[1][1])['aleatoric_uncertainty'])
-                            best_feat_loss_vf = visual_buffer[id_pred_key_flush][min_idx_vf_tuple[0]]
-                            update_cache(pos_cache, id_pred_key_flush, best_feat_loss_vf,
-                                          pos_params['shot_capacity'], similarity_threshold=similarity_threshold)
-                            del visual_buffer[id_pred_key_flush][min_idx_vf_tuple[0]]
-                    if not visual_buffer.get(id_pred_key_flush): # Check again if empty after deletion
-                        visual_buffer.pop(id_pred_key_flush, None)
-
-            if is_known_sample_bool:
-                collected_os_scores_ind_final.append(os_score_final)
-                collected_preds_ind_final.append(final_classification_pred_index_for_unient_acc)
-                collected_true_labels_ind_final.append(true_label)
-            else:
-                collected_os_scores_ood_final.append(os_score_final)
-
-            # Console Log interval
-            log_interval_console = 2000
-            if i > 0 and (i + 1) % log_interval_console == 0 and total_samples_processed > 0:
-                current_overall_acc = (100.0 * correct_predictions_total / total_samples_processed)
-                current_csid_acc = 0.0
-                if total_id_samples > 0:
-                    current_csid_acc = (100.0 * csid_acc / total_id_samples)
-
-                current_ece = 0.0
-                if len(collected_preds_for_ece) > 0:
-                    current_ece = calculate_ece(
-                        collected_preds_for_ece,
-                        collected_confs_for_ece,
-                        collected_labels_for_ece
+            if has_active_v_res and cached_classes and new_pos_cache_keys is not None:
+                text_weights_align = new_clip_weights[:, cached_classes]
+                if new_pos_cache_keys.shape[1] == text_weights_align.shape[1] and new_pos_cache_keys.shape[1] > 0:
+                    align_loss = infonce_loss(
+                        new_pos_cache_keys.t(), text_weights_align.t(), temperature=self.infonce_temp
                     )
+                    loss_components.append(align_loss * self.lambda_align)
 
-                print(f"\n---- Step {i+1} ({scenario.upper()}): Overall Acc: {current_overall_acc:.2f}% ({correct_predictions_total}/{total_samples_processed}) ----")
-                print(f"---- Step {i+1} ({scenario.upper()}): csID Acc (UniEnt style): {current_csid_acc:.2f}% ({csid_acc}/{total_id_samples}) ----")
-                print(f"---- Step {i+1} ({scenario.upper()}): ECE (on csID samples): {current_ece:.4f} ----")
+            loss = sum(loss_components)
+            if loss.requires_grad and float(loss.item()) > 0.0:
+                opt_params = [
+                    {
+                        "params": text_residue.parameters(),
+                        "lr": self.lr_text,
+                        "eps": self.adam_eps,
+                        "weight_decay": self.weight_decay,
+                    }
+                ]
+                if has_active_v_res and pos_cache_residue is not None:
+                    opt_params.append(
+                        {
+                            "params": pos_cache_residue.parameters(),
+                            "lr": self.lr_image,
+                            "eps": self.adam_eps,
+                            "weight_decay": self.weight_decay,
+                        }
+                    )
+                optimizer = torch.optim.AdamW(opt_params)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                self.opt_steps += 1
 
-                if is_open_set_scenario:
-                    current_fpr_console = ood_fp / total_id_samples if total_id_samples > 0 else 0.0
-                    current_fnr_console = ood_fn / total_ood_samples if total_ood_samples > 0 else 0.0
-                    print(f"OOD Metrics - FPR: {current_fpr_console:.4f} ({ood_fp}/{total_id_samples}), FNR: {current_fnr_console:.4f} ({ood_fn}/{total_ood_samples})")
-                    print(f"DynTh C: {current_dynamic_os_threshold_C:.4f} (GMM Fallback: {initial_os_threshold_C_fallback:.3f}), GMM fits: {gmm_fit_counter}")
-                print(f"DynTh A(Cache): {current_dynamic_threshold_A:.3f} (Fallback: {initial_conservative_os_threshold_A_fallback:.3f}), "
-                    f"DynTh B(Loss): {current_dynamic_threshold_B:.3f} (Fallback: {initial_ood_detection_threshold_B_fallback:.3f})")
-        # === End: Main Processing Loop ===
-                  
-        # --- Calculate Final Metrics ---
-        final_overall_acc = (100.0 * correct_predictions_total / total_samples_processed) if total_samples_processed > 0 else 0.0
-        acc_csid_unient_style_final = (100.0 * csid_acc / total_id_samples) if total_id_samples > 0 else 0.0
+        # --- Stage 3 & Stage 4: Refined Prediction, Final-Verification GMM, and Evolution ---
+        text_residue.eval()
+        if pos_cache_residue is not None:
+            pos_cache_residue.eval()
 
-        final_ece = 0.0
-        if len(collected_preds_for_ece) > 0:
-            final_ece = calculate_ece(
-                collected_preds_for_ece,
-                collected_confs_for_ece,
-                collected_labels_for_ece
-            )
+        with torch.no_grad():
+            eval_clip_weights = text_residue(clip_weights_local)
+            eval_raw_cos = feat @ eval_clip_weights
+            eval_clip_logits = 100.0 * eval_raw_cos
+            eval_cache_affinity = None
 
-        fpr_metric = 0.0
-        fnr_metric = 0.0
-        auroc_val = 1.0 # Ideal AUROC for a perfect non-OOD scenario (or N/A)
-        fpr_at_95_tpr_val = 0.0 # Ideal FPR@TPR95 for a perfect non-OOD scenario (or N/A)
-        oscr_val_au = 0.0
-        if is_open_set_scenario:
-            oscr_val_au = get_oscr_au(
-                score_ind=collected_os_scores_ind_final,
-                score_ood=collected_os_scores_ood_final,
-                pred=collected_preds_ind_final,
-                y_ind=collected_true_labels_ind_final
-            )
-            print(f"OSCR-AU (UniEnt style) calculated: {oscr_val_au:.4f}")
-        else:
-            acc_id_for_oscr_close_set = acc_csid_unient_style_final / 100.0
-            oscr_val_au = math.sqrt(acc_id_for_oscr_close_set * 1.0) if acc_id_for_oscr_close_set >=0 else 0.0
+            if (
+                self.pos_enabled
+                and pos_cache_keys is not None
+                and pos_cache_values is not None
+                and pos_cache_residue is not None
+                and pos_cache_residue.cache_size > 0
+                and pos_cache_residue.cache_size == pos_cache_keys.shape[1]
+                and isinstance(pos_cache_residue.residual, nn.Parameter)
+            ):
+                eval_pos_cache_keys = pos_cache_residue(pos_cache_keys)
+                eval_cache_affinity = compute_cache_affinity(
+                    feat, eval_pos_cache_keys, pos_cache_values, self.alpha, self.beta, self.k_known
+                )
 
-        if is_open_set_scenario:
-            fpr_metric = ood_fp / total_id_samples if total_id_samples > 0 else 0.0
-            fnr_metric = ood_fn / total_ood_samples if total_ood_samples > 0 else 0.0
+            # Dual-source probability-space fusion (Eq. 11-12)
+            probs_text = F.softmax(eval_clip_logits, dim=-1)
+            pred_scores = probs_text + eval_cache_affinity if eval_cache_affinity is not None else probs_text
+            pred_class = int(pred_scores.topk(1, 1, True, True)[1].item())
+            fused_norm = pred_scores / torch.clamp(pred_scores.sum(dim=-1, keepdim=True), min=1e-12)
+            conf_for_ece = float(torch.max(fused_norm, dim=-1).values.item())
 
-            y_true_ood = np.array(collected_is_known)
-            y_scores_ood_for_auroc = np.array(collected_os_scores_final)
+            # Refined openness score (Eq. 2)
+            final_cos_sim = F.cosine_similarity(feat, eval_clip_weights.t(), dim=1)
+            os_score_final = float((1.0 - final_cos_sim.max(dim=0).values).item())
 
-            if total_ood_samples > 0 and total_id_samples > 0 and len(np.unique(y_true_ood)) > 1 and len(y_scores_ood_for_auroc) == len(y_true_ood):
+            ev_final = eval_raw_cos + eval_cache_affinity if eval_cache_affinity is not None else eval_raw_cos
+            final_edua = calculate_edua_uncertainty(ev_final, lambda_au=self.lambda_au)
+            final_au = float(final_edua["aleatoric_uncertainty"].item())
+            final_eu = float(final_edua["epistemic_uncertainty"].item())
+
+        # Sliding-window 2-component GMM verification
+        predicted_as_ood = False
+        if self.is_open_set:
+            if np.isfinite(os_score_final):
+                self.final_os_window.append(os_score_final)
+            self.samples_since_gmm_refit += 1
+
+            if len(self.final_os_window) >= self.min_samples_gmm and self.samples_since_gmm_refit >= self.gmm_refit_interval:
+                self.samples_since_gmm_refit = 0
+                fit_ok = False
                 try:
-                    auroc_val = roc_auc_score(y_true_ood, -y_scores_ood_for_auroc)
-                    fpr_roc, tpr_roc, _ = roc_curve(y_true_ood, -y_scores_ood_for_auroc, pos_label=1) # ID is positive class (1)
-                    
-                    if np.sum(tpr_roc >= 0.95) > 0:
-                        fpr_at_95_tpr_val = fpr_roc[np.where(tpr_roc >= 0.95)[0][0]]
-                    elif len(fpr_roc) > 0:
-                        fpr_at_95_tpr_val = fpr_roc[-1]
-                    else:
-                        fpr_at_95_tpr_val = 1.0
-                except ValueError as e:
-                    print(f"Warning: Could not calculate AUROC/FPR@95TPR for {dataset_name}: {e}")
-                    auroc_val = 0.0
-                    fpr_at_95_tpr_val = 1.0
-            elif not (total_ood_samples > 0 and total_id_samples > 0):
-                print(f"Warning: Not calculating AUROC/FPR@95TPR for {dataset_name} as there are no OOD samples and/or no ID samples to compare against.")
+                    w_c = np.array(self.final_os_window, dtype=np.float64).reshape(-1, 1)
+                    w_fin = w_c[np.isfinite(w_c).flatten()]
+                    if w_fin.size >= max(2, self.min_samples_gmm):
+                        temp_gmm = GaussianMixture(
+                            n_components=2,
+                            random_state=0,
+                            n_init=self.gmm_n_init,
+                            tol=self.gmm_tol,
+                            reg_covar=1e-6,
+                        )
+                        temp_gmm.fit(w_fin)
+                        if temp_gmm.converged_:
+                            self.gmm_model = temp_gmm
+                            means_c = self.gmm_model.means_.flatten()
+                            if len(means_c) == 2:
+                                self.current_thresh_c = float((means_c[0] + means_c[1]) / 2.0)
+                                self.last_valid_thresh_c = self.current_thresh_c
+                                fit_ok = True
+                                self.gmm_fit_counter += 1
+                except Exception:
+                    pass
+                if not fit_ok:
+                    self.current_thresh_c = self.last_valid_thresh_c
+            else:
+                self.current_thresh_c = self.last_valid_thresh_c
+
+        if np.isfinite(os_score_final):
+            if self.gmm_model is not None and getattr(self.gmm_model, "converged_", False):
+                probs_c = self.gmm_model.predict_proba(np.array([[os_score_final]], dtype=np.float64))[0]
+                ood_comp_idx = int(np.argmax(self.gmm_model.means_.flatten()))
+                predicted_as_ood = float(probs_c[ood_comp_idx]) > self.gmm_ood_prob_threshold
+            else:
+                predicted_as_ood = os_score_final >= self.current_thresh_c
         else:
-            acc_id_for_oscr_close_set = acc_csid_unient_style_final / 100.0
+            predicted_as_ood = True
 
+        # Stage 4: Asymmetric global text prototype evolution (strictly zero OOD updates)
+        if not predicted_as_ood:
+            allow_cma = False
+            if self.q_gate_theta_q is None:
+                self.q_gate_warmup_aus.append(final_au)
+                if len(self.q_gate_warmup_aus) >= self.quality_gate_warmup:
+                    self.q_gate_theta_q = float(
+                        np.percentile(
+                            np.asarray(self.q_gate_warmup_aus, dtype=np.float64),
+                            self.quality_gate_percentile,
+                        )
+                    )
+            else:
+                allow_cma = final_au < self.q_gate_theta_q
+                self.q_gate_theta_q = (
+                    (1.0 - self.quality_gate_ema_gamma) * self.q_gate_theta_q
+                    + self.quality_gate_ema_gamma * final_au
+                )
 
-        acc_csid_unient_style_final = (100.0 * csid_acc / total_id_samples) if total_id_samples > 0 else 0.0
-        
+            if allow_cma:
+                self.num_avg += 1
+                self.clip_weights_global = (
+                    self.clip_weights_global * (self.num_avg / (self.num_avg + 1.0))
+                    + eval_clip_weights * (1.0 / (self.num_avg + 1.0))
+                )
+                self.clip_weights_global = F.normalize(self.clip_weights_global, p=2, dim=0)
+                self.text_id_updates += 1
 
-        print(f"\n---- Final Results for {dataset_name} (Scheme A) ----")
-        print(f"csID Accuracy (UniEnt style): {acc_csid_unient_style_final:.2f}%")
-        print(f"Overall Accuracy: {final_overall_acc:.2f}%")
-        print(f"ECE (on csID samples): {final_ece:.4f}")
-        if is_open_set_scenario:
-            print(f"ID vs OOD - FPR (ID as OOD): {fpr_metric:.4f}, FNR (OOD as ID): {fnr_metric:.4f}")
-            print(f"AUROC (OOD detection): {auroc_val:.4f}")
-            print(f"FPR@95TPR (ID detection): {fpr_at_95_tpr_val:.4f}")
-            print(f"OSCR: {oscr_val_au:.4f}")
-            print(f"Final Dynamic OS Threshold C: {current_dynamic_os_threshold_C:.4f}")
-            print(f"Final Dynamic A (Cache): {current_dynamic_threshold_A:.3f} (Fallback: {initial_conservative_os_threshold_A_fallback:.3f}), "
-                f"Final Dynamic B (Loss): {current_dynamic_threshold_B:.3f} (Fallback: {initial_ood_detection_threshold_B_fallback:.3f})")
-            print(f"GMM fits for C: {gmm_fit_counter}")
-        print("-" * (60 + len(dataset_name) + len(scenario)))
-
-        raw_counts_for_aggregation = {
-            'correct_total': correct_predictions_total,
-            'processed_total': total_samples_processed,
-            'id_total': total_id_samples,
-            'ood_total': total_ood_samples,
-            'fp_ood': ood_fp,
-            'fn_ood': ood_fn,
-            'csid_correct_unient_style_count': csid_acc,
-            'is_known_list': collected_is_known, # Return all collected known labels
-            'os_scores_final_list': collected_os_scores_final, # Return all collected final OS scores
+        return {
+            "pred_class": pred_class,
+            "conf_for_ece": conf_for_ece,
+            "os_score_final": os_score_final,
+            "predicted_as_ood": predicted_as_ood,
+            "final_au": final_au,
+            "final_eu": final_eu,
         }
-        return final_overall_acc, fpr_metric, fnr_metric, auroc_val, fpr_at_95_tpr_val, oscr_val_au, acc_csid_unient_style_final, raw_counts_for_aggregation, final_ece
+
+
+def run_protodcs_on_features(
+    cfg: Dict[str, Any],
+    features: torch.Tensor,
+    labels: Sequence[int],
+    is_known_flags: Sequence[bool],
+    clip_weights_init: torch.Tensor,
+    device: Optional[torch.device] = None,
+) -> Dict[str, Any]:
+    """Runs ProtoDCS on precomputed L2-normalized CLIP features (CPU or CUDA)."""
+    if device is None:
+        device = clip_weights_init.device
+    feats = features.to(device=device, dtype=torch.float32)
+    clip_weights = clip_weights_init.to(device=device, dtype=torch.float32)
+    if clip_weights.shape[0] != feats.shape[1] and clip_weights.shape[1] == feats.shape[1]:
+        clip_weights = clip_weights.t().contiguous()
+
+    adapter = ProtoDCSAdapter(cfg, clip_weights)
+
+    correct_total = 0
+    total_samples = 0
+    total_id = 0
+    total_ood = 0
+    csid_correct = 0
+    ood_fp = 0
+    ood_fn = 0
+
+    collected_is_known: List[int] = []
+    collected_os_scores: List[float] = []
+    collected_os_ind: List[float] = []
+    collected_os_ood: List[float] = []
+    collected_preds_ind: List[int] = []
+    collected_labels_ind: List[int] = []
+    collected_confs_ece: List[float] = []
+
+    for i in range(feats.shape[0]):
+        true_label = int(labels[i])
+        is_known = bool(is_known_flags[i])
+        total_samples += 1
+        if is_known:
+            total_id += 1
+        else:
+            total_ood += 1
+        collected_is_known.append(1 if is_known else 0)
+
+        out = adapter.step(feats[i : i + 1])
+        pred_cls = out["pred_class"]
+        os_score = out["os_score_final"]
+        pred_ood = out["predicted_as_ood"]
+
+        if is_known:
+            if true_label == pred_cls:
+                csid_correct += 1
+            collected_os_ind.append(os_score)
+            collected_preds_ind.append(pred_cls)
+            collected_labels_ind.append(true_label)
+            collected_confs_ece.append(out["conf_for_ece"])
+        else:
+            collected_os_ood.append(os_score)
+
+        if not pred_ood:
+            if is_known and true_label == pred_cls:
+                correct_total += 1
+        else:
+            if not is_known:
+                correct_total += 1
+
+        if adapter.is_open_set:
+            collected_os_scores.append(os_score)
+            if pred_ood and is_known:
+                ood_fp += 1
+            if (not pred_ood) and (not is_known):
+                ood_fn += 1
+
+    overall_acc = 100.0 * correct_total / max(1, total_samples)
+    csid_acc = 100.0 * csid_correct / max(1, total_id)
+    ece = calculate_ece(collected_preds_ind, collected_confs_ece, collected_labels_ind)
+
+    auroc_pct: Optional[float] = None
+    fpr95_pct: Optional[float] = None
+    oscr_pct: Optional[float] = None
+    if total_id > 0 and total_ood > 0 and len(collected_os_scores) == len(collected_is_known):
+        y_true = np.asarray(collected_is_known, dtype=np.int64)
+        scores = np.asarray(collected_os_scores, dtype=np.float64)
+        auroc_pct = 100.0 * float(roc_auc_score(y_true, -scores))
+        fpr_roc, tpr_roc, _ = roc_curve(y_true, -scores, pos_label=1)
+        fpr95_pct = 100.0 * float(fpr_roc[np.where(tpr_roc >= 0.95)[0][0]]) if np.any(tpr_roc >= 0.95) else 100.0
+        oscr_pct = 100.0 * get_oscr_au(collected_os_ind, collected_os_ood, collected_preds_ind, collected_labels_ind)
+
+    return {
+        "csid_acc": csid_acc,
+        "overall_acc": overall_acc,
+        "auroc": auroc_pct,
+        "fpr95": fpr95_pct,
+        "oscr": oscr_pct,
+        "ece": ece,
+        "id_false_rejection_rate": 100.0 * ood_fp / max(1, total_id),
+        "ood_false_accept_rate": 100.0 * ood_fn / max(1, total_ood) if total_ood > 0 else 0.0,
+        "gmm_fits": adapter.gmm_fit_counter,
+        "text_id_updates": adapter.text_id_updates,
+        "cache_s1_updates": adapter.cache_s1_updates,
+        "opt_steps": adapter.opt_steps,
+        "os_scores_final": collected_os_scores,
+    }
+
+
+def run_protodcs(
+    cfg: Dict[str, Any],
+    loader: Any,
+    clip_model: Any,
+    clip_weights: torch.Tensor,
+    dataset_name: str,
+    known_indices: Sequence[int],
+) -> Tuple[float, float, float, float, float, float, float, Dict[str, Any], float]:
+    """Runs live online ProtoDCS test-time adaptation over a PyTorch DataLoader."""
+    from utils import get_clip_logits
+
+    known_set = set(known_indices)
+    adapter = ProtoDCSAdapter(cfg, clip_weights)
+    clip_dtype = clip_weights.dtype
+
+    correct_total = 0
+    total_samples = 0
+    total_id = 0
+    total_ood = 0
+    csid_correct = 0
+    ood_fp = 0
+    ood_fn = 0
+
+    collected_is_known: List[int] = []
+    collected_os_scores: List[float] = []
+    collected_os_ind: List[float] = []
+    collected_os_ood: List[float] = []
+    collected_preds_ind: List[int] = []
+    collected_labels_ind: List[int] = []
+    collected_confs_ece: List[float] = []
+
+    for images, target in tqdm(loader, desc=f"Testing {dataset_name}"):
+        total_samples += 1
+        true_label = int(target.item())
+        is_known = true_label in known_set
+        if is_known:
+            total_id += 1
+        else:
+            total_ood += 1
+        collected_is_known.append(1 if is_known else 0)
+
+        with torch.no_grad():
+            clip_weights_for_encode = adapter.clip_weights_global.to(dtype=clip_dtype)
+            image_features, _, _, _ = get_clip_logits(images, clip_model, clip_weights_for_encode)
+
+        out = adapter.step(image_features)
+        pred_cls = out["pred_class"]
+        os_score = out["os_score_final"]
+        pred_ood = out["predicted_as_ood"]
+
+        if is_known:
+            if true_label == pred_cls:
+                csid_correct += 1
+            collected_os_ind.append(os_score)
+            collected_preds_ind.append(pred_cls)
+            collected_labels_ind.append(true_label)
+            collected_confs_ece.append(out["conf_for_ece"])
+        else:
+            collected_os_ood.append(os_score)
+
+        if not pred_ood:
+            if is_known and true_label == pred_cls:
+                correct_total += 1
+        else:
+            if not is_known:
+                correct_total += 1
+
+        if adapter.is_open_set:
+            collected_os_scores.append(os_score)
+            if pred_ood and is_known:
+                ood_fp += 1
+            if (not pred_ood) and (not is_known):
+                ood_fn += 1
+
+    final_overall_acc = 100.0 * correct_total / max(1, total_samples)
+    final_csid_acc = 100.0 * csid_correct / max(1, total_id)
+    final_ece = calculate_ece(collected_preds_ind, collected_confs_ece, collected_labels_ind)
+
+    fpr_metric = ood_fp / total_id if total_id > 0 else 0.0
+    fnr_metric = ood_fn / total_ood if total_ood > 0 else 0.0
+    auroc_val = 1.0
+    fpr_at_95_tpr_val = 0.0
+    oscr_val_au = 0.0
+
+    if adapter.is_open_set and total_id > 0 and total_ood > 0:
+        oscr_val_au = get_oscr_au(
+            score_ind=collected_os_ind,
+            score_ood=collected_os_ood,
+            pred=collected_preds_ind,
+            y_ind=collected_labels_ind,
+        )
+        y_true = np.asarray(collected_is_known, dtype=np.int64)
+        y_scores = np.asarray(collected_os_scores, dtype=np.float64)
+        if len(np.unique(y_true)) > 1 and len(y_scores) == len(y_true):
+            auroc_val = float(roc_auc_score(y_true, -y_scores))
+            fpr_roc, tpr_roc, _ = roc_curve(y_true, -y_scores, pos_label=1)
+            if np.any(tpr_roc >= 0.95):
+                fpr_at_95_tpr_val = float(fpr_roc[np.where(tpr_roc >= 0.95)[0][0]])
+            else:
+                fpr_at_95_tpr_val = 1.0
+    else:
+        acc_id = final_csid_acc / 100.0
+        oscr_val_au = math.sqrt(acc_id) if acc_id >= 0.0 else 0.0
+
+    print(f"\n---- Final Results for {dataset_name} ----")
+    print(f"csID Accuracy: {final_csid_acc:.2f}%")
+    print(f"Overall Accuracy: {final_overall_acc:.2f}%")
+    print(f"ECE (csID): {final_ece:.4f}")
+    if adapter.is_open_set and total_ood > 0:
+        print(f"ID vs OOD - FPR (ID as OOD): {fpr_metric:.4f}, FNR (OOD as ID): {fnr_metric:.4f}")
+        print(f"AUROC: {auroc_val * 100.0:.2f}% | FPR@95TPR: {fpr_at_95_tpr_val * 100.0:.2f}% | OSCR: {oscr_val_au * 100.0:.2f}%")
+    elif adapter.is_open_set:
+        print(f"Closed-Set False Rejection Rate (ID as OOD): {fpr_metric * 100.0:.2f}%")
+    print(
+        f"GMM fits: {adapter.gmm_fit_counter} | Text CMA updates: {adapter.text_id_updates} | "
+        f"Cache updates: {adapter.cache_s1_updates} | Opt steps: {adapter.opt_steps}"
+    )
+
+    raw_counts = {
+        "correct_total": correct_total,
+        "processed_total": total_samples,
+        "id_total": total_id,
+        "ood_total": total_ood,
+        "fp_ood": ood_fp,
+        "fn_ood": ood_fn,
+        "csid_correct_count": csid_correct,
+        "is_known_list": collected_is_known,
+        "os_scores_final_list": collected_os_scores,
+    }
+    return (
+        final_overall_acc,
+        fpr_metric,
+        fnr_metric,
+        auroc_val,
+        fpr_at_95_tpr_val,
+        oscr_val_au,
+        final_csid_acc,
+        raw_counts,
+        final_ece,
+    )
+
 
 # =============================================================================
-# Main function (main) - MODIFIED to reflect Scheme A
+# Main Entrypoint
 # =============================================================================
-def main():
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def main() -> None:
     args = get_arguments()
-    config_path_input = args.config # This can be a file or a directory
+
+    import clip
+    from utils import build_test_data_loader, clip_classifier, get_config_file
+
+    config_path_input = args.config
 
     print(f"Loading CLIP backbone: {args.backbone}")
-    try:
-        if args.backbone in ['RN50', 'ViT-B/16']:
-            clip_model, preprocess = clip.load(args.backbone)
-        else:
-             raise ValueError(f"Backbone {args.backbone} loading not fully implemented.")
-        clip_model.eval()
-        print("CLIP model loaded successfully.")
-    except Exception as e:
-        print(f"Error loading CLIP model {args.backbone}: {e}")
-        return
-    
-    
-    target_datasets_names = args.datasets.split('/')
-    print(f"Targeting {len(target_datasets_names)} datasets for processing: {target_datasets_names}")
-    if len(target_datasets_names) > 3:
-        dataset_group_tag = f"{target_datasets_names[0]}_to_{target_datasets_names[-1]}"
-    else:
-        dataset_group_tag = "_".join(target_datasets_names)
-    dataset_group_tag = dataset_group_tag.replace('/', '_')
+    clip_model, preprocess = clip.load(args.backbone)
+    clip_model.eval()
+    print("CLIP model loaded successfully.")
 
+    target_datasets = args.datasets.split("/")
+    dataset_group_tag = (
+        f"{target_datasets[0]}_to_{target_datasets[-1]}" if len(target_datasets) > 3 else "_".join(target_datasets)
+    )
 
-    
-    base_cfg_for_runs = None
-    datasets_info_list = []
-    all_results_individual_runs = []
-    all_results_standard_eval = []
-
+    base_cfg: Dict[str, Any] = {}
     if os.path.isfile(config_path_input):
-        print(f"\nLoading base configuration from specific file: '{config_path_input}'")
-        try:
-            with open(config_path_input, 'r') as f:
-                base_cfg_for_runs = yaml.safe_load(f)
-            print(yaml.dump(deepcopy(base_cfg_for_runs), default_flow_style=False))
-        except Exception as e:
-            print(f"Error loading base configuration file '{config_path_input}': {e}. Exiting.")
-            return
-    elif os.path.isdir(config_path_input):
-        print(f"\nConfiguration path '{config_path_input}' is a directory. Dataset-specific configs will be loaded if found.")
-        default_config_in_dir = os.path.join(config_path_input, "default.yaml")
-        if os.path.exists(default_config_in_dir):
-            print(f"Loading default config from directory: '{default_config_in_dir}'")
-            try:
-                with open(default_config_in_dir, 'r') as f:
-                    base_cfg_for_runs = yaml.safe_load(f)
-                print(yaml.dump(deepcopy(base_cfg_for_runs), default_flow_style=False))
-            except Exception as e:
-                print(f"Error loading default config '{default_config_in_dir}': {e}. Using empty base config.")
-                base_cfg_for_runs = {} # Fallback to empty or handle error
-        else:
-            base_cfg_for_runs = {} # No specific base file, no default.yaml, use empty dict
-            print("No single base config file provided, and no default.yaml in directory. Will rely on dataset-specific configs or an empty base.")
+        with open(config_path_input, "r", encoding="utf-8") as f:
+            base_cfg = yaml.safe_load(f) or {}
+    elif not os.path.isdir(config_path_input):
+        raise FileNotFoundError(f"Configuration path not found: {config_path_input}")
 
-    else: # Path is neither file nor directory
-        print(f"Error: Configuration path '{config_path_input}' is not a valid file or directory. Exiting.")
-        return
+    seed_summaries = []
+    for seed in args.seeds:
+        print(f"\n================ Seed {seed} ================")
+        results_for_seed = []
+        for dataset_name in target_datasets:
+            _set_seed(seed)
+            if os.path.isdir(config_path_input):
+                current_cfg = get_config_file(config_path_input, dataset_name)
+            else:
+                current_cfg = deepcopy(base_cfg)
 
-
-
-
-    # --- Pre-loading data for all target datasets ---
-    print(f"\n===== Pre-loading data for {len(target_datasets_names)} dataset(s) =====")
-    for dataset_name in target_datasets_names:
-        print(f"--- Preparing data for: {dataset_name} ---")
-        random.seed(1); np.random.seed(1); torch.manual_seed(1); torch.cuda.manual_seed_all(1)
-        
-        current_dataset_cfg = {} # For this specific dataset
-        if os.path.isdir(config_path_input): # If --config was a directory
-            try:
-                # get_config_file will try to find a config for dataset_name in config_path_input
-                current_dataset_cfg = get_config_file(config_path_input, dataset_name)
-                print(f"Loaded config for {dataset_name} from directory {config_path_input}:")
-                # print(yaml.dump(deepcopy(current_dataset_cfg), default_flow_style=False)) # Can be verbose
-            except FileNotFoundError:
-                print(f"Warning: No specific config found for {dataset_name} in {config_path_input}. Will use base/default config if available.")
-                current_dataset_cfg = deepcopy(base_cfg_for_runs) if base_cfg_for_runs else {}
-            except Exception as e:
-                print(f"Error loading config for {dataset_name} from {config_path_input}: {e}. Using base/default.")
-                current_dataset_cfg = deepcopy(base_cfg_for_runs) if base_cfg_for_runs else {}
-        else: # If --config was a single file, current_dataset_cfg is that base config
-            current_dataset_cfg = deepcopy(base_cfg_for_runs) if base_cfg_for_runs else {}
-
-
-        try:
             test_loader, dataset_obj = build_test_data_loader(dataset_name, args.data_root, preprocess)
-            template = getattr(dataset_obj, 'template', ["a photo of a {}."])
-            cupl_path = getattr(dataset_obj, 'cupl_path', None)
+            template = getattr(dataset_obj, "template", ["a photo of a {}."])
+            cupl_path = getattr(dataset_obj, "cupl_path", None)
 
-            # Determine known_classnames and known_indices (same logic as before)
-            if hasattr(dataset_obj, 'known_classnames_host'):
+            if hasattr(dataset_obj, "known_classnames_host"):
                 known_classnames = dataset_obj.known_classnames_host
-            elif hasattr(dataset_obj, 'known_classnames'):
+            elif hasattr(dataset_obj, "known_classnames"):
                 known_classnames = dataset_obj.known_classnames
             else:
-                default_cifar_classes = ["airplane", "automobile", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck"]
-                print(f"Warning: 'known_classnames' not explicitly defined for {dataset_name}. Using {len(default_cifar_classes)}-class defaults (e.g., CIFAR-10).")
-                known_classnames = default_cifar_classes # Fallback
+                known_classnames = [
+                    "airplane", "automobile", "bird", "cat", "deer",
+                    "dog", "frog", "horse", "ship", "truck",
+                ]
 
-            if hasattr(dataset_obj, 'known_class_indices_host'):
-                 known_indices = set(dataset_obj.known_class_indices_host)
-            elif hasattr(dataset_obj, 'known_class_indices'):
-                 known_indices = set(dataset_obj.known_class_indices)
+            if hasattr(dataset_obj, "known_class_indices_host"):
+                known_indices = set(dataset_obj.known_class_indices_host)
+            elif hasattr(dataset_obj, "known_class_indices"):
+                known_indices = set(dataset_obj.known_class_indices)
             else:
-                 print(f"Warning: 'known_class_indices' not explicitly defined for {dataset_name}. Assuming indices 0 to {len(known_classnames)-1} are known.")
-                 known_indices = set(range(len(known_classnames)))
-
+                known_indices = set(range(len(known_classnames)))
 
             clip_weights = clip_classifier(known_classnames, template, cupl_path, clip_model, args.coop, args.backbone)
+            res = run_protodcs(current_cfg, test_loader, clip_model, clip_weights, dataset_name, known_indices)
+            results_for_seed.append(res)
 
-            datasets_info_list.append({
-                'name': dataset_name,
-                'loader': test_loader,
-                'clip_model': clip_model, # clip_model is shared
-                'clip_weights': clip_weights,
-                'known_indices': known_indices,
-                'config': current_dataset_cfg # Store the specific config for this dataset
-            })
-            print(f"Successfully prepared {dataset_name}. Num samples: {len(test_loader.dataset)}, Num known classes: {len(known_classnames)}")
-        except Exception as e:
-            print(f"Error preparing data for {dataset_name}: {e}. Skipping this dataset.")
-            continue # Skip to the next dataset_name in the loop
+        seed_summary = {
+            "seed": seed,
+            "csid_acc": float(np.mean([r[6] for r in results_for_seed])),
+            "overall_acc": float(np.mean([r[0] for r in results_for_seed])),
+            "auroc": float(np.mean([r[3] * 100.0 for r in results_for_seed])),
+            "fpr95": float(np.mean([r[4] * 100.0 for r in results_for_seed])),
+            "oscr": float(np.mean([r[5] * 100.0 for r in results_for_seed])),
+            "ece": float(np.mean([r[8] for r in results_for_seed])),
+        }
+        seed_summaries.append(seed_summary)
+        print(
+            f"\n--- Seed {seed} Mean ({dataset_group_tag}) ---\n"
+            f"csID Acc: {seed_summary['csid_acc']:.2f}% | AUROC: {seed_summary['auroc']:.2f}% | "
+            f"FPR95: {seed_summary['fpr95']:.2f}% | OSCR: {seed_summary['oscr']:.2f}% | "
+            f"ECE: {seed_summary['ece']:.4f}"
+        )
 
-    
-    print(f"===== Successfully pre-loaded {len(datasets_info_list)} dataset(s) for processing =====\n")
+    if len(seed_summaries) > 1:
+        print(f"\n=== Multi-Seed Summary across {args.seeds} ({dataset_group_tag}) ===")
+        for key, label in [
+            ("csid_acc", "csID Acc (%)"),
+            ("auroc", "AUROC (%)"),
+            ("fpr95", "FPR95 (%)"),
+            ("oscr", "OSCR (%)"),
+            ("ece", "ECE"),
+        ]:
+            vals = np.asarray([s[key] for s in seed_summaries], dtype=np.float64)
+            print(f"{label:14s}: {np.mean(vals):.2f} +/- {np.std(vals, ddof=0):.2f}")
 
-    all_results_standard_eval = [] # Ensure it's initialized here if not globally
-
-    for data_info in datasets_info_list:
-        dataset_name = data_info['name']
-        loader = data_info['loader']
-        clip_weights_val = data_info['clip_weights'] # Use a different variable name like clip_weights_val to avoid conflict if clip_weights is used elsewhere
-        known_indices_val = data_info['known_indices'] # Same for known_indices
-        current_cfg_for_dataset_val = data_info['config']
-
-        print(f"\n===== Running Standard Evaluation for Dataset: {dataset_name} =====")
-
-        try:
-            results_tuple = run_protodcs(current_cfg_for_dataset_val, loader, clip_model, clip_weights_val, dataset_name, known_indices_val)
-            all_results_standard_eval.append(results_tuple) # Store full results tuple
-
-        except Exception as e:
-            print(f"Error during standard evaluation for {dataset_name}: {e}")
-            all_results_standard_eval.append((0,0,0,0,0,0, {}))
-            
-    if (args.optuna_mode == 0 and all_results_individual_runs) or \
-        (args.optuna_mode is None and all_results_standard_eval):
-        
-        # Determine which results to average
-        results_to_average = []
-        if args.optuna_mode == 0 and all_results_individual_runs:
-            results_to_average = all_results_individual_runs
-            avg_acc_s = np.mean([r[0] for r in results_to_average if r]) 
-            avg_fpr_s = np.mean([r[1] for r in results_to_average if r])
-            avg_fnr_s = np.mean([r[2] for r in results_to_average if r])
-            avg_auroc_s = np.mean([r[3] for r in results_to_average if r])
-            avg_fpr95_s = np.mean([r[4] for r in results_to_average if r])
-            avg_oscr_s = np.mean([r[5] for r in results_to_average if r])
-            csID = np.mean([r[6] for r in results_to_average if r])
-            avg_ece = np.mean([r[8] for r in results_to_average if r])
-            print(f"\n--- Average Results for Optuna Mode 0 (Individual Runs for {dataset_group_tag}) ---")
-            print(f"Avg OverallAcc: {avg_acc_s:.2f}%, Avg csIDAcc: {csID:.2f}%, Avg FPR: {avg_fpr_s:.4f}, Avg FNR: {avg_fnr_s:.4f}")
-            print(f"Avg AUROC: {avg_auroc_s:.4f}, Avg FPR@95TPR: {avg_fpr95_s:.4f}, Avg OSCR: {avg_oscr_s:.4f}")
-            print(f"Avg ECE: {avg_ece:.4f}")
-
-
-        elif args.optuna_mode is None and all_results_standard_eval:
-            results_to_average = all_results_standard_eval
-            avg_acc_std = np.mean([r[0] for r in results_to_average if r])
-            avg_fpr_std = np.mean([r[1] for r in results_to_average if r])
-            avg_fnr_std = np.mean([r[2] for r in results_to_average if r])
-            avg_auroc_std = np.mean([r[3] for r in results_to_average if r])
-            avg_fpr95_std = np.mean([r[4] for r in results_to_average if r])
-            avg_oscr_std = np.mean([r[5] for r in results_to_average if r])
-            csID = np.mean([r[6] for r in results_to_average if r])
-            avg_ece = np.mean([r[8] for r in results_to_average if r])
-            print(f"\n--- Average Results for Standard Evaluation (across {dataset_group_tag}) ---")
-            print(f"Avg OverallAcc: {avg_acc_std:.2f}%, Avg csIDAcc: {csID:.2f}%, Avg FPR: {avg_fpr_std:.4f}, Avg FNR: {avg_fnr_std:.4f}")
-            print(f"Avg AUROC: {avg_auroc_std:.4f}, Avg FPR@95TPR: {avg_fpr95_std:.4f}, Avg OSCR: {avg_oscr_std:.4f}")
-            print(f"Avg ECE: {avg_ece:.4f}")
-
-    print(f"\n===== All processing in main script finished for dataset group '{dataset_group_tag}'. =====")
 
 if __name__ == "__main__":
     main()
