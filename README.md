@@ -1,6 +1,6 @@
 # ProtoDCS
 
-Official final PyTorch implementation of the **IEEE TCSVT 2026** paper:
+Official PyTorch implementation of the **IEEE TCSVT 2026** paper:
 
 > **ProtoDCS: Toward Robust and Efficient Open-Set Test-Time Adaptation for Vision-Language Models**  
 > Wei Luo\*, Yangfan Ou\*, Jin Deng, Zeshuai Deng, Xiquan Yan, Zhiquan Wen†, and Mingkui Tan†  
@@ -194,7 +194,7 @@ python run_protodcs.py \
   --seeds 42 100 2026
 ```
 
-**CIFAR-10-C + SVHN-C (ResNet-50):**
+**CIFAR-10-C + SVHN-C (15 corruptions, ResNet-50, 3 seeds):**
 ```bash
 python run_protodcs.py \
   --config ./configs/ood-cifar10.yaml \
@@ -203,6 +203,7 @@ python run_protodcs.py \
   --data-root ./dataset/ \
   --seeds 42 100 2026
 ```
+> **Note on RN50 view protocol:** By default, `utils.py` (`build_test_data_loader`) applies 64-view AugMix (`get_preprocess()`) to `ood1..ood15` for both `ViT-B/16` and `RN50`. The `RN50` reference row in Section 7 reports verified single-view (`1-view`) evaluation (passing the standard CLIP `preprocess` directly without 64-view AugMix).
 
 **CIFAR-100-C + SVHN-C (15 corruptions, ViT-B/16, 3 seeds):**
 ```bash
@@ -242,20 +243,20 @@ python run_protodcs.py \
 
 ## 7. Benchmark Results
 
-The table below reports both the **Paper Reported** values from IEEE TCSVT 2026 (Tables I–III) and **This Implementation** reference results averaged over all 15 severity-5 corruptions across 3 random seeds (`42, 100, 2026`, mean ± std):
+The table below reports both the **Paper Reported** values from IEEE TCSVT 2026 (Tables I–III) and **This Implementation** verified reference results averaged over all 15 severity-5 corruptions across 3 random seeds (`42, 100, 2026`, mean ± std):
 
-| Benchmark (15 Corruptions) | Source | Acc (%) | AUROC (%) | FPR95 (%) | OSCR (%) |
-| --- | --- | :---: | :---: | :---: | :---: |
-| **CIFAR-10-C** (ViT-B/16, 64-view) | Paper Reported (Table I) | `67.37 ± 0.53` | `95.44 ± 0.02` | `24.34 ± 0.07` | `65.95 ± 0.47` |
-| | This Implementation | `68.74 ± 0.24` | `95.69 ± 0.10` | `23.13 ± 0.57` | `67.52 ± 0.25` |
-| **CIFAR-100-C** (ViT-B/16, 1-view) | Paper Reported (Table I) | `37.44 ± 0.20` | `76.29 ± 0.02` | `75.10 ± 0.01` | `33.55 ± 0.15` |
-| | This Implementation | `38.34 ± 0.08` | `76.96 ± 0.10` | `78.94 ± 0.12` | `34.53 ± 0.10` |
-| **Tiny-ImageNet-C** (ViT-B/16, 1-view) | Paper Reported (Table III) | `31.15 ± 0.17` | `58.04 ± 0.02` | `92.08 ± 0.06` | `23.74 ± 0.12` |
-| | This Implementation | `31.61 ± 0.02` | `58.16 ± 0.04` | `92.50 ± 0.07` | `24.23 ± 0.01` |
-| **CIFAR-10-C** (RN50) | Paper Reported (Table II) | `43.95 ± 0.43` | `77.19 ± 0.56` | `82.35 ± 0.55` | `37.20 ± 0.42` |
-| | This Implementation *(1-view)* | `41.60 ± 0.29` | `74.87 ± 0.18` | `81.11 ± 0.42` | `34.69 ± 0.34` |
+| Benchmark (15 Corruptions) | Source | Views | Acc (%) | AUROC (%) | FPR95 (%) | OSCR (%) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **CIFAR-10-C** (ViT-B/16) | Paper Reported (Table I) | 64-view | `67.37 ± 0.53` | `95.44 ± 0.02` | `24.34 ± 0.07` | `65.95 ± 0.47` |
+| | This Implementation | 64-view | `68.74 ± 0.24` | `95.69 ± 0.10` | `23.13 ± 0.57` | `67.52 ± 0.25` |
+| **CIFAR-100-C** (ViT-B/16) | Paper Reported (Table I) | 1-view | `37.44 ± 0.20` | `76.29 ± 0.02` | `75.10 ± 0.01` | `33.55 ± 0.15` |
+| | This Implementation | 1-view | `38.34 ± 0.08` | `76.96 ± 0.10` | `78.94 ± 0.12` | `34.53 ± 0.10` |
+| **Tiny-ImageNet-C** (ViT-B/16) | Paper Reported (Table III) | 1-view | `31.15 ± 0.17` | `58.04 ± 0.02` | `92.08 ± 0.06` | `23.74 ± 0.12` |
+| | This Implementation | 1-view | `31.61 ± 0.02` | `58.16 ± 0.04` | `92.50 ± 0.07` | `24.23 ± 0.01` |
+| **CIFAR-10-C** (RN50) | Paper Reported (Table II) | 64-view | `43.95 ± 0.43` | `77.19 ± 0.56` | `82.35 ± 0.55` | `37.20 ± 0.42` |
+| | This Implementation | 1-view | `41.60 ± 0.29` | `74.87 ± 0.18` | `81.11 ± 0.42` | `34.69 ± 0.34` |
 
-> **Scope Note:** Reference numbers above reflect the exact evaluation of this implementation under the specified view-count protocols. Minor differences from published figures (such as FPR95 on CIFAR-100-C or closed-set ImageNet rejection under an active 2-component GMM) can occur depending on evaluation protocol and random stream ordering.
+> **Scope Note:** Reference numbers for *This Implementation* reflect verified evaluations under the exact view-count protocol listed in the **Views** column (`64-view` AugMix for CIFAR-10-C ViT-B/16; `1-view` for CIFAR-100-C, Tiny-ImageNet-C, and CIFAR-10-C RN50). Note that the default `ood1..ood15` command in Section 6 uses 64-view AugMix (`utils.py`), and 64-view RN50 is not separately tabulated above. Minor differences from published figures (such as FPR95 on CIFAR-100-C or closed-set ImageNet rejection under an active 2-component GMM) can occur depending on evaluation protocol and random stream ordering.
 
 ---
 
